@@ -1,0 +1,25 @@
+# ============================================================
+#  Midnight Monitor — déploiement Render (Blueprint)
+#  Render lit ce fichier si tu le pousses à la racine du dépôt.
+# ============================================================
+services:
+  - type: web
+    name: midnight-monitor
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: AGENT_KEY
+        generateValue: true          # clé partagée avec client.py
+      - key: SESSION_SECRET
+        generateValue: true          # signature des cookies de session
+      - key: PANEL_USERS
+        sync: false                  # ex: "alice:MotDePasseFort,bob:AutreMotDePasse"
+      - key: HEARTBEAT_INTERVAL
+        value: 10
+      - key: OFFLINE_AFTER
+        value: 30
