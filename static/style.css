@@ -37,7 +37,7 @@ code { font-family: var(--mono); font-size: 12.5px; background: var(--raised); b
 .ic-lg { width: 22px; height: 22px; stroke-width: 2; }
 .ic-xl { width: 32px; height: 32px; stroke-width: 1.5; color: var(--dim); }
 use { pointer-events: none; }
-#i-moon, .brand .ic, .auth-brand .ic, .ic-xl { stroke-width: 2; }
+#i-moon, #i-refresh, #i-pause, #i-play, #i-stop, .brand .ic, .auth-brand .ic, .ic-xl { stroke-width: 2; }
 
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
@@ -274,7 +274,7 @@ select { appearance: none; padding-right: 30px;
 .table tbody tr[data-id]:active td { background: rgba(255, 255, 255, .04); }
 
 /* ---------- fiche PC (modale) ---------- */
-.modal-pc { max-width: 660px; max-height: calc(100vh - 40px); overflow: auto; }
+.modal-pc { max-width: 840px; max-height: calc(100vh - 40px); overflow: auto; }
 .modal-pc .modal-head { padding: 14px 14px 14px 18px; }
 .pcm-titlebox { min-width: 0; }
 .pcm-titlebox h3 { font-size: 15px; font-weight: 650; display: flex; align-items: center; gap: 9px; }
@@ -290,10 +290,6 @@ select { appearance: none; padding-right: 30px;
 }
 .menu-item:hover:not(:disabled), .menu-item.active { background: var(--raised); color: var(--text); }
 .menu-item:disabled { color: var(--dim); cursor: not-allowed; }
-.menu-item .soon {
-  margin-left: auto; font-size: 10.5px; font-weight: 500; color: var(--dim);
-  border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px; line-height: 1.6;
-}
 .pcm-content { padding: 16px 18px 18px; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .pcm-hint { color: var(--dim); text-align: center; padding: 56px 12px; align-self: stretch; }
 
@@ -324,12 +320,88 @@ select { appearance: none; padding-right: 30px;
 
 .copy-btn.copied { color: var(--ok) !important; border-color: rgba(76, 183, 130, .5) !important; background: rgba(76, 183, 130, .08) !important; }
 
+/* ---------- fiche PC : catégories ---------- */
+.cat-prompt {
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  text-align: center; padding: 46px 16px;
+}
+.cat-prompt-sm { padding: 28px 16px; }
+.cat-ico {
+  width: 46px; height: 46px; display: grid; place-items: center;
+  color: var(--muted); border: 1px solid var(--line-2); border-radius: 10px; background: var(--raised);
+}
+.cat-ico .ic { width: 22px; height: 22px; }
+.cat-title { font-weight: 650; font-size: 15px; }
+.cat-desc { color: var(--muted); font-size: 13px; max-width: 360px; line-height: 1.55; }
+.cat-note { color: var(--dim); font-size: 12px; }
+.btn-collect { height: 38px; padding: 0 22px; margin-top: 4px; }
+.row-actions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.head-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ---------- catégorie Processus ---------- */
+.proc-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.proc-search { max-width: 240px; height: 30px; font-size: 13px; }
+.proc-count { margin-left: auto; color: var(--dim); font-size: 12px; font-family: var(--mono); }
+.proc-wrap { border: 1px solid var(--line); border-radius: var(--r); background: var(--bg); overflow: auto; max-height: 46vh; }
+.proc-table { width: 100%; border-collapse: collapse; font-size: 12.5px; min-width: 545px; }
+.proc-table th {
+  text-align: left; padding: 8px; white-space: nowrap;
+  font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--dim); position: sticky; top: 0; background: var(--bg); z-index: 1;
+  border-bottom: 1px solid var(--line);
+}
+.proc-table th.th-actions { text-align: right; }
+.proc-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.proc-table tbody tr:last-child td { border-bottom: 0; }
+.proc-table tbody tr:hover td { background: rgba(255, 255, 255, .02); }
+.proc-table .p-name { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+.proc-table .tnum { font-variant-numeric: tabular-nums; }
+.proc-table .td-actions { text-align: right; white-space: nowrap; }
+.proc-table .td-actions > * { margin-left: 3px; }
+.badge-status {
+  display: inline-block; padding: 0 7px; font-size: 11px; line-height: 1.7;
+  color: var(--muted); border: 1px solid var(--line-2); border-radius: 4px;
+}
+.badge-status.st-stopped { color: #e3c27f; border-color: rgba(217, 164, 65, .45); background: rgba(217, 164, 65, .08); }
+.act-btn { display: inline-grid; place-items: center; width: 26px; height: 26px; color: var(--muted); margin-top: 1px; vertical-align: middle; }
+.act-btn:disabled { opacity: .3; cursor: not-allowed; }
+.act-btn:disabled:hover { background: none; border-color: transparent; color: var(--muted); }
+.act-pause:hover:not(:disabled) { color: #e3c27f; border-color: rgba(217, 164, 65, .4); background: rgba(217, 164, 65, .08); }
+.act-resume:hover:not(:disabled) { color: var(--ok); border-color: rgba(76, 183, 130, .4); background: rgba(76, 183, 130, .08); }
+.act-stop:hover:not(:disabled) { color: var(--bad); border-color: rgba(229, 89, 79, .4); background: rgba(229, 89, 79, .08); }
+#proc-notice:empty { display: none; }
+
+/* ---------- fiche PC : petites largeurs (après les styles de base, sinon la cascade les écrase) ---------- */
 @media (max-width: 860px) {
-  .modal-pc { max-width: 480px; }
+  .modal-pc { max-width: 560px; }
   .pcm-body { grid-template-columns: 1fr; }
   .pcm-menu { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; }
   .pcm-menu-title { display: none; }
   .menu-item { width: auto; }
   .info-row { grid-template-columns: 1fr auto; }
   .info-label { grid-column: 1 / -1; padding-top: 0; }
+}
+
+/* ---------- petits écrans ---------- */
+@media (max-width: 600px) {
+  body { font-size: 13px; }
+  .head { padding: 14px 16px 12px; }
+  .head-title { font-size: 17px; }
+  .content { padding: 14px 16px; gap: 12px; }
+  .kpi { padding: 10px 12px; }
+  .kpi-num { font-size: 19px; }
+  .table th, .table td { padding: 8px 10px; }
+  .toast { left: 12px; right: 12px; max-width: none; }
+  .modal-backdrop { padding: 8px; }
+  .modal-pc { max-width: none; width: 100%; max-height: calc(100vh - 16px); max-height: calc(100dvh - 16px); }
+  .modal-pc .modal-head { padding: 12px; }
+  .pcm-content { padding: 12px; }
+  .pcm-hint { padding: 36px 10px; }
+  .info-head { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .head-actions { width: 100%; }
+  .cat-prompt { padding: 30px 10px; }
+  .proc-search { flex: 1 1 100%; max-width: none; }
+  .proc-count { margin-left: 0; }
+  .proc-table { min-width: 540px; }
+  .proc-wrap { max-height: 52vh; }
 }

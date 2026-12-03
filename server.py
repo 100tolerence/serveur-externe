@@ -48,7 +48,8 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER") or os.environ.get("SENTINEL_SECURE_COOKIES") == "1"),
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    MAX_CONTENT_LENGTH=16 * 1024,   # les payloads de heartbeat sont minuscules
+    # Heartbeat minuscule, mais la liste des processus d'un PC peut dépasser 16 Ko.
+    MAX_CONTENT_LENGTH=512 * 1024,
 )
 
 
@@ -109,6 +110,7 @@ SCHEMA = (
         id           INTEGER PRIMARY KEY AUTOINCREMENT,
         machine_id   TEXT NOT NULL,
         command      TEXT NOT NULL,
+        params       TEXT NOT NULL DEFAULT '',
         status       TEXT NOT NULL DEFAULT 'pending',
         result       TEXT NOT NULL DEFAULT '',
         error        TEXT NOT NULL DEFAULT '',
@@ -124,7 +126,11 @@ SCHEMA = (
 # Catégories que le panel peut demander au client (menu de la fiche PC).
 COMMANDS = {
     "sysinfo": "Système",
+    "reseau": "Réseau",
+    "processus": "Processus",
+    "proc_action": "Action processus",
 }
+PROCESS_ACTIONS = ("pause", "resume", "stop")
 COMMAND_TTL = 3600          # les commandes de plus d'une heure sont purgées
 COMMAND_TIMEOUT = 600       # 10 min sans réponse du PC => échec
 
@@ -134,10 +140,18 @@ def ensure_db():
     try:
         for stmt in SCHEMA:
             db.execute(stmt)
+        _migrate_commands(db)
         db.commit()
         _bootstrap_admin(db)
     finally:
         db.close()
+
+
+def _migrate_commands(db):
+    """Ajoute la colonne params aux vieilles bases locales (Render repart de zéro)."""
+    cols = [r["name"] for r in db.execute("PRAGMA table_info(commands)").fetchall()]
+    if "params" not in cols:
+        db.execute("ALTER TABLE commands ADD COLUMN params TEXT NOT NULL DEFAULT ''")
 
 
 def _prune_commands(db):
@@ -195,6 +209,27 @@ def _clean(value, limit):
         return ""
     text = " ".join(str(value).split())
     return text[:limit]
+
+
+def _limit_result(value, depth=0):
+    """Nettoie un résultat en PRÉSERVANT la structure JSON (listes de processus…).
+    Les chaînes restent tronquées, les listes/dicts sont bornés en taille."""
+    if isinstance(value, str):
+        return value[:3000]
+    if value is None or isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return round(value, 3)
+    if depth >= 6:
+        return _clean(value, 300)
+    if isinstance(value, list):
+        return [_limit_result(item, depth + 1) for item in value[:400]]
+    if isinstance(value, dict):
+        clean = {}
+        for key, item in list(value.items())[:60]:
+            clean[str(key)[:60]] = _limit_result(item, depth + 1)
+        return clean
+    return _clean(value, 300)
 
 
 def _valid_username(name):
@@ -330,20 +365,25 @@ def api_heartbeat():
 
     # Commandes en attente pour ce PC (demandées depuis le panel).
     pending = db.execute(
-        "SELECT id, command FROM commands WHERE machine_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 5",
+        "SELECT id, command, params FROM commands WHERE machine_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 5",
         (mid,),
     ).fetchall()
-    return jsonify(
-        ok=True,
-        server_time=now,
-        commands=[{"id": r["id"], "type": r["command"]} for r in pending],
-    )
+    commands = []
+    for r in pending:
+        item = {"id": r["id"], "type": r["command"]}
+        if r["params"]:
+            try:
+                item["params"] = json.loads(r["params"])
+            except ValueError:
+                pass
+        commands.append(item)
+    return jsonify(ok=True, server_time=now, commands=commands)
 
 
 @app.route("/api/machines/<machine_id>/command", methods=["POST"])
 @login_required
 def api_machine_command_create(machine_id):
-    """Le panel demande au PC d'exécuter une commande (ex. : sysinfo)."""
+    """Le panel demande au PC d'exécuter une commande (collecte ou action)."""
     token = request.headers.get("X-CSRF-Token", "")
     good = session.get("csrf") or ""
     if not token or not good or not secrets.compare_digest(token, good):
@@ -357,14 +397,39 @@ def api_machine_command_create(machine_id):
     if command not in COMMANDS:
         return jsonify(ok=False, error="commande inconnue"), 400
 
+    # proc_action porte ses paramètres (PID + action) et reste réservé aux admins.
+    params_json = ""
+    if command == "proc_action":
+        user = current_user()
+        if user is None or user["role"] != "admin":
+            return jsonify(ok=False, error="action réservée aux administrateurs"), 403
+        params = data.get("params")
+        if not isinstance(params, dict):
+            return jsonify(ok=False, error="paramètres manquants"), 400
+        try:
+            pid = int(params.get("pid"))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="pid invalide"), 400
+        if pid <= 0 or pid > 4194304:
+            return jsonify(ok=False, error="pid invalide"), 400
+        action = str(params.get("action") or "").strip().lower()
+        if action not in PROCESS_ACTIONS:
+            return jsonify(ok=False, error="action inconnue"), 400
+        params_json = json.dumps(
+            {"pid": pid, "action": action, "name": _clean(params.get("name"), 120)},
+            ensure_ascii=False,
+        )
+    elif data.get("params"):
+        return jsonify(ok=False, error="cette commande ne prend pas de paramètres"), 400
+
     db = get_db()
     if not db.execute("SELECT 1 FROM machines WHERE machine_id = ?", (mid,)).fetchone():
         return jsonify(ok=False, error="machine introuvable"), 404
 
     _prune_commands(db)
     cur = db.execute(
-        "INSERT INTO commands(machine_id, command, status, requested_at) VALUES(?, ?, 'pending', ?)",
-        (mid, command, time.time()),
+        "INSERT INTO commands(machine_id, command, params, status, requested_at) VALUES(?, ?, ?, 'pending', ?)",
+        (mid, command, params_json, time.time()),
     )
     db.commit()
     return jsonify(ok=True, command_id=cur.lastrowid)
@@ -410,6 +475,60 @@ def api_machine_command_latest(machine_id):
     )
 
 
+@app.route("/api/machines/<machine_id>/commands/<int:command_id>", methods=["GET"])
+@login_required
+def api_machine_command_one(machine_id, command_id):
+    """Le panel suit une commande précise (ex. : action sur un processus)."""
+    mid = (machine_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="identifiant invalide"), 400
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM commands WHERE id = ? AND machine_id = ?", (command_id, mid)
+    ).fetchone()
+    row = _expire_stale(db, row)
+    if row is None:
+        return jsonify(ok=False, error="commande introuvable"), 404
+    result = {}
+    if row["status"] == "done" and row["result"]:
+        try:
+            result = json.loads(row["result"])
+        except ValueError:
+            result = {}
+    return jsonify(
+        ok=True,
+        command={
+            "id": row["id"],
+            "command": row["command"],
+            "status": row["status"],
+            "result": result,
+            "error": row["error"],
+            "requested_at": row["requested_at"],
+            "finished_at": row["finished_at"],
+        },
+    )
+
+
+@app.route("/api/machines/<machine_id>/command", methods=["DELETE"])
+@admin_required
+def api_machine_command_forget(machine_id):
+    """Bouton « Oublier » : efface les derniers résultats d'une catégorie."""
+    token = request.headers.get("X-CSRF-Token", "")
+    good = session.get("csrf") or ""
+    if not token or not good or not secrets.compare_digest(token, good):
+        return jsonify(ok=False, error="jeton CSRF invalide"), 400
+    mid = (machine_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="identifiant invalide"), 400
+    command = (request.args.get("command") or "").strip().lower()
+    if command not in COMMANDS:
+        return jsonify(ok=False, error="commande inconnue"), 400
+    db = get_db()
+    cur = db.execute("DELETE FROM commands WHERE machine_id = ? AND command = ?", (mid, command))
+    db.commit()
+    return jsonify(ok=True, deleted=cur.rowcount)
+
+
 @app.route("/api/command-result", methods=["POST"])
 def api_command_result():
     """Le client renvoie le résultat d'une commande (même modèle ouvert que le heartbeat)."""
@@ -433,12 +552,9 @@ def api_command_result():
         result = data.get("result")
         if not isinstance(result, dict):
             return jsonify(ok=False, error="résultat invalide"), 400
-        clean = {}
-        for key, value in list(result.items())[:30]:
-            if isinstance(value, str):
-                clean[str(key)[:40]] = value.replace("\r\n", "\n")[:2000]
-            else:
-                clean[str(key)[:40]] = _clean(value, 500)
+        clean = _limit_result(result)
+        if len(json.dumps(clean, ensure_ascii=False)) > 120_000:
+            return jsonify(ok=False, error="résultat trop volumineux"), 400
         db.execute(
             "UPDATE commands SET status = 'done', result = ?, finished_at = ? WHERE id = ?",
             (json.dumps(clean, ensure_ascii=False), time.time(), cid),
