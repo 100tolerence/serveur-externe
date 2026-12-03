@@ -2,7 +2,7 @@
 
 **Sentinel** surveille tes machines : un petit script console (`client.py`) envoie un
 *signal de vie* toutes les **10 secondes** à ton serveur Render, et un **panel web**
-(thème midnight, protégé par identifiant + mot de passe) affiche chaque PC :
+(protégé par identifiant + mot de passe) affiche chaque PC :
 
 - nom du PC
 - utilisateur de session (si il y en a un)
@@ -17,10 +17,9 @@
 | Fichier | Rôle |
 | --- | --- |
 | `server.py` | Serveur Flask : reçoit les heartbeats et sert le panel web |
-| `templates/` + `static/` | Interface du panel (thème midnight : étoiles, verre dépoli) |
+| `templates/` + `static/` | Interface du panel (tableau de bord sobre, sans dépendance externe) |
 | `requirements.txt` | Dépendances du serveur (Flask + gunicorn) |
 | `render.yaml` | Blueprint Render : déploiement + disque persistant en un clic |
-| `Procfile` | Commande de démarrage (utile si tu crées le service manuellement) |
 
 > `client.py` (le programme à lancer sur chaque PC) est distribué **séparément**,
 > dans le paquet complet : il n'a pas besoin d'être dans ce dépôt GitHub.
@@ -115,7 +114,7 @@
 - Ouvre l'URL Render (`https://ton-app.onrender.com`) → connexion → **Machines**.
 - Le titre de l'onglet affiche `(en ligne / total)` en continu ; le panel se
   rafraîchit toutes les **5 s**, les compteurs défilent à la **seconde**.
-- Recherche (nom, utilisateur, IP) et filtres **Tous / En ligne / Hors ligne**.
+- Tableau des machines avec recherche (nom, utilisateur, IP, système) et filtres **Tous / En ligne / Hors ligne**.
 - Onglet **Utilisateurs** (admin uniquement) : créer un compte, changer un mot de
   passe, supprimer un compte. Un **lecteur** consulte, un **admin** gère.
 

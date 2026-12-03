@@ -5,7 +5,7 @@ Sentinel — serveur de supervision (Flask), prévu pour tourner sur Render.
 
 Rôles :
   * Reçoit les heartbeats des PC (POST /api/heartbeat) et les enregistre en SQLite.
-  * Sert le panel web (thème midnight) protégé par identifiant + mot de passe.
+  * Sert le panel web protégé par identifiant + mot de passe.
   * Permet à l'admin de créer / gérer les comptes depuis l'onglet Utilisateurs.
 
 Lancement en production (Render) :
@@ -110,7 +110,7 @@ def ensure_db():
 
 
 def _bootstrap_admin(db):
-    """Crée le compte admin au premier démarrage si aucune compte n'existe."""
+    """Crée le compte admin au premier démarrage si aucun compte n'existe."""
     if db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] > 0:
         return
     username = (os.environ.get("ADMIN_USERNAME") or "admin").strip() or "admin"
@@ -128,7 +128,7 @@ def _bootstrap_admin(db):
     print("  Compte administrateur cree : %s" % username)
     if generated:
         print("  Mot de passe initial      : %s" % password)
-        print("  Note-le maintenant, il ne sera plus jamais affiche.")
+        print("  Notez-le maintenant, il ne sera plus affiche.")
     else:
         print("  Mot de passe : defini via la variable ADMIN_PASSWORD.")
     print("=" * 60, flush=True)
@@ -222,7 +222,7 @@ def _check_csrf():
     token = request.form.get("csrf", "")
     good = session.get("csrf") or ""
     if not token or not good or not secrets.compare_digest(token, good):
-        abort(400, description="Jeton CSRF invalide — recharge la page.")
+        abort(400, description="Jeton CSRF invalide — rechargez la page.")
 
 
 def _ctx(**extra):
@@ -291,7 +291,7 @@ def login():
         ip = _client_ip()
         locked = _login_locked_seconds(ip)
         if locked:
-            flash("Trop de tentatives — réessaie dans %d s." % locked, "error")
+            flash("Trop de tentatives — réessayez dans %d s." % locked, "error")
             return render_template("login.html", **_ctx())
 
         username = _clean(request.form.get("username"), 32)
@@ -428,7 +428,7 @@ def users_delete():
     if not target:
         flash("Compte introuvable.", "error")
     elif target["username"] == session.get("user"):
-        flash("Tu ne peux pas supprimer ton propre compte.", "error")
+        flash("Vous ne pouvez pas supprimer votre propre compte.", "error")
     elif target["role"] == "admin":
         admins = db.execute("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'").fetchone()["n"]
         if admins <= 1:

@@ -1,64 +1,69 @@
 {% extends "layout.html" %}
-{% block title %}Sentinel — Machines{% endblock %}
+{% block title %}Machines — Sentinel{% endblock %}
+{% block heading %}Machines{% endblock %}
+{% block subheading %}État du parc en temps réel.{% endblock %}
 
 {% block content %}
-<section class="stats">
-  <div class="stat-card">
-    <div class="stat-ic ic-indigo">
-      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/></svg>
-    </div>
-    <div class="stat-body">
-      <span class="stat-num mono" id="stat-total">–</span>
-      <span class="stat-label">Machines</span>
-    </div>
+<section class="kpis" aria-label="Synthèse">
+  <div class="kpi">
+    <span class="kpi-label">Total</span>
+    <span class="kpi-num" id="stat-total">–</span>
   </div>
-  <div class="stat-card">
-    <div class="stat-ic ic-green">
-      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-    </div>
-    <div class="stat-body">
-      <span class="stat-num mono" id="stat-online">–</span>
-      <span class="stat-label">En ligne</span>
-    </div>
+  <div class="kpi">
+    <span class="kpi-label"><i class="dot dot-ok"></i>En ligne</span>
+    <span class="kpi-num" id="stat-online">–</span>
   </div>
-  <div class="stat-card">
-    <div class="stat-ic ic-red">
-      <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-    </div>
-    <div class="stat-body">
-      <span class="stat-num mono" id="stat-offline">–</span>
-      <span class="stat-label">Hors ligne</span>
-    </div>
+  <div class="kpi">
+    <span class="kpi-label"><i class="dot dot-bad"></i>Hors ligne</span>
+    <span class="kpi-num" id="stat-offline">–</span>
   </div>
 </section>
 
 <section class="toolbar">
-  <div class="search">
-    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-    <input type="search" id="search" placeholder="Rechercher un PC, un utilisateur, une IP…" autocomplete="off">
+  <label class="search">
+    <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+    <input type="search" id="search" placeholder="Rechercher par nom, utilisateur, IP ou système" autocomplete="off">
+  </label>
+  <div class="seg" id="chips" role="group" aria-label="Filtrer par état">
+    <button type="button" class="seg-btn active" data-f="all">Tous <span id="c-all">0</span></button>
+    <button type="button" class="seg-btn" data-f="online">En ligne <span id="c-on">0</span></button>
+    <button type="button" class="seg-btn" data-f="offline">Hors ligne <span id="c-off">0</span></button>
   </div>
-  <div class="chips" id="chips">
-    <button class="chip active" data-f="all">Tous <b class="mono" id="c-all">0</b></button>
-    <button class="chip chip-green" data-f="online">En ligne <b class="mono" id="c-on">0</b></button>
-    <button class="chip chip-red" data-f="offline">Hors ligne <b class="mono" id="c-off">0</b></button>
-  </div>
-  <div class="refresh" id="refresh">
-    <span class="live-dot" id="live-dot"></span>
+  <div class="sync" id="refresh">
+    <i class="dot dot-ok" id="live-dot"></i>
     <span id="refresh-txt">Connexion…</span>
   </div>
 </section>
 
-<section id="grid" class="grid" aria-live="polite"></section>
-
-<div id="empty" class="empty hidden">
-  <svg class="empty-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-  <h2>Aucune machine pour l'instant</h2>
-  <p>Lance <code>python client.py</code> sur un PC : il apparaîtra ici en moins de {{ heartbeat_hint }} secondes.</p>
+<div id="conn-banner" class="notice notice-bad hidden" role="alert">
+  <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
+  Connexion au serveur perdue. Nouvelle tentative en cours.
 </div>
 
-<div id="conn-banner" class="conn-banner hidden">
-  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
-  Connexion au serveur perdue — nouvelle tentative en cours…
+<section class="card table-card" id="table-card">
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>État</th>
+          <th>Machine</th>
+          <th>Utilisateur</th>
+          <th>Système</th>
+          <th>IP publique</th>
+          <th>Dernier signal</th>
+          <th>Script actif</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+  <div id="nores" class="table-empty hidden">Aucune machine ne correspond à cette recherche.</div>
+</section>
+
+<div id="empty" class="empty hidden">
+  <svg class="ic ic-xl" aria-hidden="true"><use href="#i-moon"/></svg>
+  <p class="empty-title">Aucune machine enregistrée</p>
+  <p class="empty-text">Lancez <code>python client.py</code> sur un poste : il apparaîtra ici en moins de {{ heartbeat_hint }} secondes.</p>
 </div>
 {% endblock %}
 

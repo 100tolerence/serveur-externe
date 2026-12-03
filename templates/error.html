@@ -1,9 +1,9 @@
 {% extends "layout.html" %}
-{% block title %}Sentinel — Erreur{% endblock %}
+{% block title %}Erreur {{ code }} — Sentinel{% endblock %}
+{% block heading %}Erreur {{ code }}{% endblock %}
 {% block content %}
-<div class="error-box">
-  <span class="error-code mono">{{ code }}</span>
-  <p>{{ message }}</p>
-  <a class="btn btn-primary" href="/">Retour au panel</a>
+<div class="empty">
+  <p class="empty-title">{{ message }}</p>
+  <a class="btn btn-primary" href="/">Retour aux machines</a>
 </div>
 {% endblock %}
