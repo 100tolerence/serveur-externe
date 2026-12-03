@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Sentinel — Connexion{% endblock %}
+
+{% macro icon_eye() -%}
+<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+{%- endmacro %}
+{% macro icon_moon() -%}
+<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+{%- endmacro %}
+
+{% block body %}
+<div class="login-wrap">
+  <div class="login-card" {% if get_flashed_messages() %}data-shake="1"{% endif %}>
+    <div class="login-logo">{{ icon_moon() }}</div>
+    <h1 class="login-title">Sentinel</h1>
+    <p class="login-sub">Supervision de parc — accès réservé</p>
+
+    {% with msgs = get_flashed_messages(with_categories=true) %}
+      {% for cat, m in msgs %}
+      <div class="alert {% if cat == 'error' %}alert-red{% else %}alert-green{% endif %}">{{ m }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <form method="post" action="{{ url_for('login', next=request.args.get('next')) }}" class="login-form">
+      <label class="field">
+        <span class="field-label">Identifiant</span>
+        <input type="text" name="username" autocomplete="username" autofocus required>
+      </label>
+      <label class="field">
+        <span class="field-label">Mot de passe</span>
+        <div class="pw-field">
+          <input type="password" name="password" id="pw" autocomplete="current-password" required>
+          <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Afficher le mot de passe" title="Afficher / masquer">{{ icon_eye() }}</button>
+        </div>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Se connecter</button>
+    </form>
+  </div>
+  <p class="login-foot">heartbeat {{ heartbeat_hint }} s · session chiffrée HTTPS</p>
+</div>
+
+<script>
+  (function () {
+    var btn = document.getElementById('pw-toggle');
+    var pw = document.getElementById('pw');
+    if (btn && pw) {
+      btn.addEventListener('click', function () {
+        pw.type = pw.type === 'password' ? 'text' : 'password';
+        btn.classList.toggle('on', pw.type === 'text');
+      });
+    }
+    var card = document.querySelector('.login-card');
+    if (card && card.dataset.shake) {
+      card.classList.add('shake');
+    }
+  })();
+</script>
+{% endblock %}

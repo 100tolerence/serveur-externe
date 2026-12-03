@@ -1,0 +1,9 @@
+{% extends "layout.html" %}
+{% block title %}Sentinel — Erreur{% endblock %}
+{% block content %}
+<div class="error-box">
+  <span class="error-code mono">{{ code }}</span>
+  <p>{{ message }}</p>
+  <a class="btn btn-primary" href="/">Retour au panel</a>
+</div>
+{% endblock %}

@@ -1,0 +1,132 @@
+{% extends "layout.html" %}
+{% block title %}Sentinel — Utilisateurs{% endblock %}
+
+{% block content %}
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}
+  <div class="toast {% if cat == 'error' %}toast-red{% else %}toast-green{% endif %}" data-toast>{{ m }}</div>
+  {% endfor %}
+{% endwith %}
+
+<section class="panel-head">
+  <h1>Comptes d'accès</h1>
+  <p>Chaque personne peut avoir son propre identifiant et mot de passe pour consulter le panel. Un compte <em>lecteur</em> voit les machines, un compte <em>admin</em> peut en plus gérer les comptes.</p>
+</section>
+
+<section class="card form-card">
+  <h2 class="card-title">
+    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+    Créer un compte
+  </h2>
+  <form method="post" action="/utilisateurs/creer" class="user-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="form-row">
+      <label class="field">
+        <span class="field-label">Identifiant</span>
+        <input type="text" name="username" placeholder="ex : marie" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}">
+      </label>
+      <label class="field">
+        <span class="field-label">Mot de passe</span>
+        <div class="pw-field">
+          <input type="password" name="password" id="pw-create" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6 caractères minimum">
+          <button type="button" class="pw-toggle" data-pw-target="pw-create" aria-label="Afficher le mot de passe">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </label>
+      <label class="field">
+        <span class="field-label">Rôle</span>
+        <select name="role">
+          <option value="viewer" selected>Lecteur</option>
+          <option value="admin">Admin</option>
+        </select>
+      </label>
+      <button type="submit" class="btn btn-primary">Créer le compte</button>
+    </div>
+  </form>
+</section>
+
+<section class="card table-card">
+  <h2 class="card-title">
+    <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+    Comptes existants ({{ users | length }})
+  </h2>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Identifiant</th>
+          <th>Rôle</th>
+          <th>Créé le</th>
+          <th class="th-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr data-user-row="{{ u.username }}">
+          <td>
+            <span class="cell-user">{{ u.username }}</span>
+            {% if u.username == username %}<span class="badge badge-you">toi</span>{% endif %}
+          </td>
+          <td>
+            {% if u.role == 'admin' %}<span class="badge badge-admin">admin</span>
+            {% else %}<span class="badge badge-viewer">lecteur</span>{% endif %}
+          </td>
+          <td class="mono cell-date" data-epoch="{{ u.created_at }}">…</td>
+          <td class="td-actions">
+            <button type="button" class="btn btn-ghost btn-sm act-pw" data-user="{{ u.username }}">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              Mot de passe
+            </button>
+            {% if u.username != username %}
+            <form method="post" action="/utilisateurs/supprimer" class="inline-form" data-confirm="Supprimer définitivement le compte « {{ u.username }} » ?">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="username" value="{{ u.username }}">
+              <button type="submit" class="btn btn-danger btn-sm">
+                <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
+                Supprimer
+              </button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Modale : changer le mot de passe -->
+<div class="modal-backdrop hidden" id="modal-pw">
+  <div class="modal">
+    <div class="modal-head">
+      <h3>Changer le mot de passe</h3>
+      <button type="button" class="modal-close" id="modal-pw-close" aria-label="Fermer">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <form method="post" action="/utilisateurs/motdepasse" class="modal-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" id="modal-pw-user" value="">
+      <p class="modal-user">Compte : <strong id="modal-pw-name">—</strong></p>
+      <label class="field">
+        <span class="field-label">Nouveau mot de passe</span>
+        <div class="pw-field">
+          <input type="password" name="password" id="pw-modal" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6 caractères minimum">
+          <button type="button" class="pw-toggle" data-pw-target="pw-modal" aria-label="Afficher le mot de passe">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="modal-pw-cancel">Annuler</button>
+        <button type="submit" class="btn btn-primary">Enregistrer</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='users.js') }}"></script>
+{% endblock %}
