@@ -4,7 +4,9 @@
 Sentinel — serveur de supervision (Flask), prévu pour tourner sur Render.
 
 Rôles :
-  * Reçoit les heartbeats des PC (POST /api/heartbeat) et les enregistre en SQLite.
+  * Reçoit les heartbeats des PC (POST /api/heartbeat) et les enregistre en SQLite (fichier sur disque).
+  * Sauvegarde automatiquement un snapshot dans un dépôt GitHub privé (voir persist.py) pour
+    survivre aux redémarrages de l'offre gratuite de Render, dont le disque est éphémère.
   * Sert le panel web protégé par identifiant + mot de passe.
   * Permet à l'admin de créer / gérer les comptes depuis l'onglet Utilisateurs.
 
@@ -30,19 +32,17 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from persist import SnapshotSync
+
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ------------------------------------------------------------------ config
-DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
-USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
-
-
 def _db_path():
-    """Chemin SQLite (utilisé seulement sans DATABASE_URL).
+    """Chemin SQLite. Retourne (chemin, disque_persistant).
 
-    Retourne (chemin, persistant). `persistant` vaut False quand la base est dans le
-    dossier de l'application : sur Render ce stockage est effacé à chaque redémarrage.
+    `disque_persistant` vaut False quand le fichier est dans le dossier de l'application :
+    sur l'offre gratuite de Render, il est effacé à chaque redémarrage (d'où le snapshot GitHub).
     """
     env = os.environ.get("SENTINEL_DB_PATH")
     if env:
@@ -54,10 +54,7 @@ def _db_path():
     return os.path.join(APP_DIR, "sentinel.db"), False
 
 
-if USE_PG:
-    DB_PATH, DB_PERSISTENT = "PostgreSQL (DATABASE_URL)", True
-else:
-    DB_PATH, DB_PERSISTENT = _db_path()
+DB_PATH, DISK_PERSISTENT = _db_path()
 ONLINE_THRESHOLD = int(os.environ.get("SENTINEL_ONLINE_THRESHOLD", "30"))   # s sans signal => hors ligne
 HEARTBEAT_HINT = int(os.environ.get("SENTINEL_HEARTBEAT_HINT", "10"))       # intervalle conseillé au client
 
@@ -73,52 +70,28 @@ app.config.update(
 
 
 # ------------------------------------------------------------------ base de données
-# Même code pour SQLite (local / disque Render) et PostgreSQL (DATABASE_URL, ex. Neon, Supabase).
-class DB:
-    """Petit adaptateur : placeholders `?` partout, lignes accessibles par nom de colonne."""
-
-    def __init__(self, conn, pg):
-        self.conn = conn
-        self.pg = pg
-
-    def execute(self, sql, params=()):
-        if self.pg:
-            return self.conn.execute(sql.replace("?", "%s"), params)
-        return self.conn.execute(sql, params)
-
-    def commit(self):
-        self.conn.commit()
-
-    def rollback(self):
-        self.conn.rollback()
-
-    def close(self):
-        self.conn.close()
-
-
+# Simple fichier SQLite sur disque + snapshot GitHub (persist.py) pour survivre aux redémarrages.
 def _connect():
-    if USE_PG:
-        import psycopg
-        from psycopg.rows import dict_row
-        conn = psycopg.connect(
-            DATABASE_URL, row_factory=dict_row, connect_timeout=15,
-            prepare_threshold=None,          # compatible avec les poolers (Supabase, pgbouncer)
-        )
-        return DB(conn, True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
-    return DB(conn, False)
+    return conn
 
 
 def _is_duplicate(exc):
-    if isinstance(exc, sqlite3.IntegrityError):
-        return True
-    if USE_PG:
-        import psycopg
-        return isinstance(exc, psycopg.errors.UniqueViolation)
-    return False
+    return isinstance(exc, sqlite3.IntegrityError)
+
+
+sync = SnapshotSync(
+    _connect,
+    repo=os.environ.get("SENTINEL_SYNC_REPO"),
+    token=os.environ.get("SENTINEL_SYNC_TOKEN"),
+    branch=os.environ.get("SENTINEL_SYNC_BRANCH", "main"),
+    path=os.environ.get("SENTINEL_SYNC_PATH", "sentinel-data.json"),
+    interval=os.environ.get("SENTINEL_SYNC_INTERVAL", "900"),
+)
+DB_PERSISTENT = DISK_PERSISTENT or sync.enabled
 
 
 def get_db():
@@ -163,26 +136,36 @@ SCHEMA = (
 
 
 def ensure_db():
-    last_err = None
-    for attempt in range(1, 6):              # une base gratuite peut mettre quelques secondes à se réveiller
-        try:
-            db = _connect()
-            break
-        except Exception as exc:             # noqa: BLE001
-            last_err = exc
-            print("[sentinel] connexion base impossible (%d/5) : %s" % (attempt, exc), flush=True)
-            time.sleep(3)
-    else:
-        raise RuntimeError("Impossible de joindre la base de données : %s" % last_err)
+    db = _connect()
     try:
-        if not USE_PG:
-            db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA synchronous=FULL")
         for stmt in SCHEMA:
             db.execute(stmt)
         db.commit()
+
+        # Disque vide (redémarrage de l'offre gratuite) : on restaure le dernier snapshot GitHub.
+        # Si GitHub est injoignable on REFUSE de démarrer : démarrer à vide puis sauvegarder
+        # écraserait les vraies données.
+        if sync.enabled and db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] == 0:
+            last_err = None
+            for attempt in range(1, 6):
+                try:
+                    restored = sync.restore()
+                    print("[sentinel] snapshot GitHub : %s" % (
+                        "donnees restaurees" if restored else "aucun snapshot (premier demarrage)"), flush=True)
+                    break
+                except Exception as exc:         # noqa: BLE001
+                    last_err = exc
+                    print("[sentinel] restauration impossible (%d/5) : %s" % (attempt, exc), flush=True)
+                    time.sleep(3)
+            else:
+                raise RuntimeError("Restauration du snapshot GitHub impossible : %s" % last_err)
+
         _bootstrap_admin(db)
     finally:
         db.close()
+    sync.start()
+    sync.mark(hard=True)     # premier envoi si GitHub n'a encore rien (sans effet si identique)
 
 
 def _bootstrap_admin(db):
@@ -200,6 +183,7 @@ def _bootstrap_admin(db):
         (username, generate_password_hash(password), time.time()),
     )
     db.commit()
+    sync.mark()
     print("=" * 60)
     print("  Compte administrateur cree : %s" % username)
     if generated:
@@ -331,6 +315,7 @@ def api_heartbeat():
 
     now = time.time()
     db = get_db()
+    is_new = db.execute("SELECT 1 FROM machines WHERE machine_id = ?", (mid,)).fetchone() is None
     db.execute(
         """
         INSERT INTO machines(machine_id, name, os_user, os_info, ip,
@@ -356,6 +341,7 @@ def api_heartbeat():
         ),
     )
     db.commit()
+    sync.mark(hard=is_new)   # nouvelle machine : sauvegarde rapide ; sinon sauvegarde périodique
     return jsonify(ok=True, server_time=now)
 
 
@@ -444,6 +430,7 @@ def api_machine_delete(machine_id):
     db = get_db()
     cur = db.execute("DELETE FROM machines WHERE machine_id = ?", (mid,))
     db.commit()
+    sync.mark()
     if cur.rowcount == 0:
         return jsonify(ok=False, error="machine introuvable"), 404
     return jsonify(ok=True)
@@ -487,6 +474,7 @@ def users_create():
                 (username, generate_password_hash(password), role, time.time()),
             )
             db.commit()
+            sync.mark()
             flash("Compte « %s » créé (%s)." % (username, "admin" if role == "admin" else "lecteur"), "ok")
         except Exception as exc:  # noqa: BLE001
             if not _is_duplicate(exc):
@@ -512,6 +500,7 @@ def users_password():
             (generate_password_hash(password), username),
         )
         get_db().commit()
+        sync.mark()
         flash("Mot de passe de « %s » mis à jour." % username, "ok")
     return redirect(url_for("users_page"))
 
@@ -535,10 +524,12 @@ def users_delete():
         else:
             db.execute("DELETE FROM users WHERE username = ?", (username,))
             db.commit()
+            sync.mark()
             flash("Compte « %s » supprimé." % username, "ok")
     else:
         db.execute("DELETE FROM users WHERE username = ?", (username,))
         db.commit()
+        sync.mark()
         flash("Compte « %s » supprimé." % username, "ok")
     return redirect(url_for("users_page"))
 
@@ -556,8 +547,11 @@ def not_found(_e):
 
 # ------------------------------------------------------------------ démarrage
 ensure_db()
-print("[sentinel] base de donnees : %s (%s)" % (
-    DB_PATH, "persistante" if DB_PERSISTENT else "TEMPORAIRE - effacee au redemarrage : definissez DATABASE_URL ou montez un disque"
+print("[sentinel] base de donnees : %s | disque %s | snapshot GitHub %s" % (
+    DB_PATH,
+    "persistant" if DISK_PERSISTENT else "temporaire",
+    "ACTIF (donnees conservees)" if sync.enabled else
+    "inactif - donnees PERDUES au redemarrage : definissez SENTINEL_SYNC_REPO et SENTINEL_SYNC_TOKEN",
 ), flush=True)
 
 if __name__ == "__main__":

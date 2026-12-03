@@ -1,4 +1,5 @@
-# Blueprint Render — déploie Sentinel (offre gratuite + base Postgres externe gratuite)
+# Blueprint Render — déploie Sentinel (offre gratuite, sans base de données :
+# fichier SQLite + snapshot automatique dans un dépôt GitHub privé)
 # New + -> Blueprint -> choisis ce dépôt GitHub
 services:
   - type: web
@@ -17,5 +18,7 @@ services:
         value: admin
       - key: ADMIN_PASSWORD
         sync: false           # Render te demandera la valeur au déploiement
-      - key: DATABASE_URL
-        sync: false           # URL Postgres (Neon / Supabase), voir le README
+      - key: SENTINEL_SYNC_REPO
+        sync: false           # dépôt GitHub PRIVÉ dédié aux données, ex. toi/sentinel-data
+      - key: SENTINEL_SYNC_TOKEN
+        sync: false           # jeton GitHub fine-grained (Contents: read/write), voir le README
