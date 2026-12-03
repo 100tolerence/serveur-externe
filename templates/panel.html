@@ -7,7 +7,7 @@
 {% if not persistent %}
 <div class="notice notice-warn" role="alert">
   <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
-  <span>Stockage temporaire : les machines enregistrées seront perdues au prochain redémarrage du serveur. Montez un disque persistant sur <code>/data</code> (voir le README).</span>
+  <span>Stockage temporaire : les machines et les comptes seront perdus au prochain redémarrage. Renseignez la variable <code>DATABASE_URL</code> (base Postgres gratuite) ou montez un disque persistant (voir le README).</span>
 </div>
 {% endif %}
 

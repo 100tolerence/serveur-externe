@@ -18,46 +18,72 @@
 | --- | --- |
 | `server.py` | Serveur Flask : reçoit les heartbeats et sert le panel web |
 | `templates/` + `static/` | Interface du panel (tableau de bord sobre, sans dépendance externe) |
-| `requirements.txt` | Dépendances du serveur (Flask + gunicorn) |
-| `render.yaml` | Blueprint Render : déploiement + disque persistant en un clic |
+| `requirements.txt` | Dépendances du serveur (Flask, gunicorn, psycopg) |
+| `render.yaml` | Blueprint Render : déploiement sur l'offre gratuite en un clic |
 
 > `client.py` (le programme à lancer sur chaque PC) est distribué **séparément**,
 > dans le paquet complet : il n'a pas besoin d'être dans ce dépôt GitHub.
 
 ---
 
-## 1. Déployer le serveur sur Render
+## 1. Déployer le serveur sur Render (offre gratuite)
 
-### Option A — Blueprint (recommandé)
+L'offre gratuite de Render n'a pas de disque : tout ce qui est écrit sur le serveur est
+effacé à chaque redémarrage. Les données (machines, comptes) sont donc stockées dans une
+**base PostgreSQL gratuite externe**. Sentinel s'y connecte via la variable `DATABASE_URL`.
+
+### Étape 1 — Créer la base gratuite (Neon, ~2 minutes)
+
+1. Crée un compte sur [neon.tech](https://neon.tech) → **Create project** (région Europe).
+2. Sur le tableau de bord, copie la **Connection string** (format `postgresql://utilisateur:motdepasse@hôte/base?sslmode=require`).
+
+> [Supabase](https://supabase.com) fonctionne aussi : *Project Settings → Database → Connection string*.
+
+### Étape 2 — Déployer sur Render
+
+**Option A — Blueprint (recommandé)**
 
 1. Pousse ce dossier dans un **dépôt GitHub** (privé de préférence).
 2. Sur [render.com](https://dashboard.render.com) : **New +** → **Blueprint** → choisis le dépôt.
-3. Render lit `render.yaml` et te demande juste une valeur : **`ADMIN_PASSWORD`**
-   (le mot de passe du compte admin initial). Valide : c'est déployé.
-4. Le disque persistant de 1 Go (`/data`) conserve la base SQLite entre les redémarrages.
-   Il nécessite l'offre **Starter** (payante). Sans disque, l'app fonctionne quand même,
-   mais la base repasse à côté du code (perdue au redéploiement).
+3. Render demande deux valeurs : **`ADMIN_PASSWORD`** (mot de passe du compte admin initial)
+   et **`DATABASE_URL`** (la chaîne copiée à l'étape 1). Valide.
 
-### Option B — Manuel
+**Option B — Manuel**
 
-1. **New +** → **Web Service** → connecte ton dépôt.
+1. **New +** → **Web Service** → connecte ton dépôt, offre **Free**.
 2. Runtime **Python**, build : `pip install -r requirements.txt`,
    commande de démarrage : `gunicorn server:app --workers 1 --threads 8 --timeout 90 --bind 0.0.0.0:$PORT`
-3. Ajoute les variables d'environnement (voir tableau plus bas).
-4. Onglet **Disks** : crée un disque monté sur `/data` (1 Go suffit largement).
+3. Ajoute les variables d'environnement (tableau ci-dessous), dont `DATABASE_URL`.
+
+### Vérifier que les données sont bien conservées
+
+Dans les **Logs** Render, au démarrage, tu dois voir :
+`base de donnees : PostgreSQL (DATABASE_URL) (persistante)`.
+Si tu vois `TEMPORAIRE`, `DATABASE_URL` est absente ou mal saisie ; le panel affiche aussi un bandeau jaune.
 
 ### Variables d'environnement
 
 | Variable | Obligatoire ? | Rôle |
 | --- | --- | --- |
+| `DATABASE_URL` | **oui sur l'offre gratuite** | URL de la base PostgreSQL (Neon, Supabase…) |
 | `SECRET_KEY` | oui | Clé des sessions (utilise *generateValue* sur Render) |
 | `ADMIN_USERNAME` | non | Identifiant admin initial (défaut : `admin`) |
 | `ADMIN_PASSWORD` | conseillé | Mot de passe admin initial ; s'il est absent, un mot de passe fort est **généré et affiché une fois dans les logs** Render |
 | `SENTINEL_ONLINE_THRESHOLD` | non | Secondes sans signal avant « Hors ligne » (défaut : `30`) |
 | `SENTINEL_HEARTBEAT_HINT` | non | Intervalle annoncé dans l'interface (défaut : `10`) |
+| `SENTINEL_DB_PATH` / `SENTINEL_DATA_DIR` | non | Sans `DATABASE_URL` : base SQLite sur un disque persistant (offre payante, disque sur `/data`) |
 
 > Le compte admin est créé **au premier démarrage uniquement**. Ensuite, crée et gère
 > tous les comptes depuis l'onglet **Utilisateurs** du panel (rôles admin / lecteur).
+
+### À savoir sur l'offre gratuite
+
+- Render met le service **en veille après 15 minutes sans requête**. Tant qu'au moins un PC
+  envoie son signal (toutes les 10 s), le serveur reste éveillé. Si tous les PC sont éteints,
+  il s'endort, puis se réveille (~1 minute) à la première visite ou au premier signal.
+  Aucune donnée n'est perdue : tout est dans la base externe.
+- Les bases gratuites Neon/Supabase peuvent se mettre en pause quand elles ne sont pas utilisées ;
+  elles redémarrent automatiquement à la première connexion (quelques secondes).
 
 ---
 
@@ -108,17 +134,6 @@
   puis : `sudo systemctl enable --now sentinel`
 
 ---
-
-### Conservation des données
-
-Les machines (y compris hors ligne) et les comptes sont stockés dans une base SQLite.
-Elle n'est conservée après un redémarrage **que si elle se trouve sur le disque persistant** :
-
-- Au démarrage, les logs affichent `base de donnees : /data/sentinel.db (persistante)`.
-- S'ils affichent `TEMPORAIRE`, le disque n'est pas monté : les données sont perdues à chaque
-  redémarrage ou redéploiement, et le panel affiche un bandeau d'avertissement.
-- Solution sur Render : offre **Starter** + disque monté sur `/data` (déjà prévu dans `render.yaml`),
-  ou variable `SENTINEL_DB_PATH` vers un chemin situé sur un volume persistant.
 
 ## 3. Utiliser le panel
 

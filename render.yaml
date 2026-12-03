@@ -1,10 +1,10 @@
-# Blueprint Render — déploie Sentinel en un clic
-# (New + -> Blueprint -> choisis ce dépôt GitHub)
+# Blueprint Render — déploie Sentinel (offre gratuite + base Postgres externe gratuite)
+# New + -> Blueprint -> choisis ce dépôt GitHub
 services:
   - type: web
     name: sentinel
     runtime: python
-    plan: starter            # le disque persistant nécessite une offre payante
+    plan: free
     healthCheckPath: /login
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn server:app --workers 1 --threads 8 --timeout 90 --bind 0.0.0.0:$PORT
@@ -17,7 +17,5 @@ services:
         value: admin
       - key: ADMIN_PASSWORD
         sync: false           # Render te demandera la valeur au déploiement
-    disk:
-      name: sentinel-data
-      mountPath: /data        # la base SQLite y est stockée (persistante)
-      sizeGB: 1
+      - key: DATABASE_URL
+        sync: false           # URL Postgres (Neon / Supabase), voir le README

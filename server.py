@@ -34,12 +34,15 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ------------------------------------------------------------------ config
-def _db_path():
-    """Base SQLite : SENTINEL_DB_PATH, sinon disque persistant Render (/data), sinon à côté du code.
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+USE_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 
-    Retourne (chemin, persistant). `persistant` vaut False quand la base est stockée
-    dans le dossier de l'application : sur Render ce stockage est effacé à chaque
-    redémarrage / redéploiement.
+
+def _db_path():
+    """Chemin SQLite (utilisé seulement sans DATABASE_URL).
+
+    Retourne (chemin, persistant). `persistant` vaut False quand la base est dans le
+    dossier de l'application : sur Render ce stockage est effacé à chaque redémarrage.
     """
     env = os.environ.get("SENTINEL_DB_PATH")
     if env:
@@ -51,7 +54,10 @@ def _db_path():
     return os.path.join(APP_DIR, "sentinel.db"), False
 
 
-DB_PATH, DB_PERSISTENT = _db_path()
+if USE_PG:
+    DB_PATH, DB_PERSISTENT = "PostgreSQL (DATABASE_URL)", True
+else:
+    DB_PATH, DB_PERSISTENT = _db_path()
 ONLINE_THRESHOLD = int(os.environ.get("SENTINEL_ONLINE_THRESHOLD", "30"))   # s sans signal => hors ligne
 HEARTBEAT_HINT = int(os.environ.get("SENTINEL_HEARTBEAT_HINT", "10"))       # intervalle conseillé au client
 
@@ -67,13 +73,58 @@ app.config.update(
 
 
 # ------------------------------------------------------------------ base de données
+# Même code pour SQLite (local / disque Render) et PostgreSQL (DATABASE_URL, ex. Neon, Supabase).
+class DB:
+    """Petit adaptateur : placeholders `?` partout, lignes accessibles par nom de colonne."""
+
+    def __init__(self, conn, pg):
+        self.conn = conn
+        self.pg = pg
+
+    def execute(self, sql, params=()):
+        if self.pg:
+            return self.conn.execute(sql.replace("?", "%s"), params)
+        return self.conn.execute(sql, params)
+
+    def commit(self):
+        self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        self.conn.close()
+
+
+def _connect():
+    if USE_PG:
+        import psycopg
+        from psycopg.rows import dict_row
+        conn = psycopg.connect(
+            DATABASE_URL, row_factory=dict_row, connect_timeout=15,
+            prepare_threshold=None,          # compatible avec les poolers (Supabase, pgbouncer)
+        )
+        return DB(conn, True)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return DB(conn, False)
+
+
+def _is_duplicate(exc):
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    if USE_PG:
+        import psycopg
+        return isinstance(exc, psycopg.errors.UniqueViolation)
+    return False
+
+
 def get_db():
     db = getattr(g, "_db", None)
     if db is None:
-        db = g._db = sqlite3.connect(DB_PATH, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=5000")
+        db = g._db = _connect()
     return db
 
 
@@ -81,36 +132,53 @@ def get_db():
 def close_db(_exc):
     db = getattr(g, "_db", None)
     if db is not None:
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS machines (
+        machine_id        TEXT PRIMARY KEY,
+        name              TEXT NOT NULL DEFAULT '',
+        os_user           TEXT NOT NULL DEFAULT '',
+        os_info           TEXT NOT NULL DEFAULT '',
+        ip                TEXT NOT NULL DEFAULT '',
+        first_seen        DOUBLE PRECISION NOT NULL,
+        last_seen         DOUBLE PRECISION NOT NULL,
+        client_started_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        username      TEXT PRIMARY KEY,
+        password_hash TEXT NOT NULL,
+        role          TEXT NOT NULL DEFAULT 'viewer',
+        created_at    DOUBLE PRECISION NOT NULL
+    )
+    """,
+)
 
 
 def ensure_db():
-    db = sqlite3.connect(DB_PATH, timeout=10)
-    db.row_factory = sqlite3.Row
+    last_err = None
+    for attempt in range(1, 6):              # une base gratuite peut mettre quelques secondes à se réveiller
+        try:
+            db = _connect()
+            break
+        except Exception as exc:             # noqa: BLE001
+            last_err = exc
+            print("[sentinel] connexion base impossible (%d/5) : %s" % (attempt, exc), flush=True)
+            time.sleep(3)
+    else:
+        raise RuntimeError("Impossible de joindre la base de données : %s" % last_err)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=FULL")
-        db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS machines (
-                machine_id        TEXT PRIMARY KEY,
-                name              TEXT NOT NULL DEFAULT '',
-                os_user           TEXT NOT NULL DEFAULT '',
-                os_info           TEXT NOT NULL DEFAULT '',
-                ip                TEXT NOT NULL DEFAULT '',
-                first_seen        REAL NOT NULL,
-                last_seen         REAL NOT NULL,
-                client_started_at REAL NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS users (
-                username      TEXT PRIMARY KEY,
-                password_hash TEXT NOT NULL,
-                role          TEXT NOT NULL DEFAULT 'viewer',
-                created_at    REAL NOT NULL
-            );
-            """
-        )
+        if not USE_PG:
+            db.execute("PRAGMA synchronous=FULL")
+        for stmt in SCHEMA:
+            db.execute(stmt)
         db.commit()
         _bootstrap_admin(db)
     finally:
@@ -420,7 +488,10 @@ def users_create():
             )
             db.commit()
             flash("Compte « %s » créé (%s)." % (username, "admin" if role == "admin" else "lecteur"), "ok")
-        except sqlite3.IntegrityError:
+        except Exception as exc:  # noqa: BLE001
+            if not _is_duplicate(exc):
+                raise
+            db.rollback()
             flash("L'identifiant « %s » existe déjà." % username, "error")
     return redirect(url_for("users_page"))
 
@@ -486,7 +557,7 @@ def not_found(_e):
 # ------------------------------------------------------------------ démarrage
 ensure_db()
 print("[sentinel] base de donnees : %s (%s)" % (
-    DB_PATH, "persistante" if DB_PERSISTENT else "TEMPORAIRE - effacee au redemarrage, montez un disque sur /data"
+    DB_PATH, "persistante" if DB_PERSISTENT else "TEMPORAIRE - effacee au redemarrage : definissez DATABASE_URL ou montez un disque"
 ), flush=True)
 
 if __name__ == "__main__":
