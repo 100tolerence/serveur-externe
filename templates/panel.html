@@ -4,12 +4,6 @@
 {% block subheading %}État du parc en temps réel.{% endblock %}
 
 {% block content %}
-{% if not persistent %}
-<div class="notice notice-warn" role="alert">
-  <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
-  <span>Stockage temporaire : les machines et les comptes seront perdus au prochain redémarrage. Renseignez <code>SENTINEL_SYNC_REPO</code> et <code>SENTINEL_SYNC_TOKEN</code> pour la sauvegarde automatique gratuite sur GitHub (voir le README).</span>
-</div>
-{% endif %}
 
 <section class="kpis" aria-label="Synthèse">
   <div class="kpi">
