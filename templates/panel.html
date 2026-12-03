@@ -4,6 +4,13 @@
 {% block subheading %}État du parc en temps réel.{% endblock %}
 
 {% block content %}
+{% if not persistent %}
+<div class="notice notice-warn" role="alert">
+  <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
+  <span>Stockage temporaire : les machines enregistrées seront perdues au prochain redémarrage du serveur. Montez un disque persistant sur <code>/data</code> (voir le README).</span>
+</div>
+{% endif %}
+
 <section class="kpis" aria-label="Synthèse">
   <div class="kpi">
     <span class="kpi-label">Total</span>
@@ -42,7 +49,7 @@
 
 <section class="card table-card" id="table-card">
   <div class="table-wrap">
-    <table class="table">
+    <table class="table" id="machines-table" data-admin="{{ 1 if role == 'admin' else 0 }}" data-csrf="{{ csrf }}">
       <thead>
         <tr>
           <th>État</th>
@@ -52,6 +59,7 @@
           <th>IP publique</th>
           <th>Dernier signal</th>
           <th>Script actif</th>
+          {% if role == 'admin' %}<th class="th-actions"><span class="sr">Actions</span></th>{% endif %}
         </tr>
       </thead>
       <tbody id="rows"></tbody>

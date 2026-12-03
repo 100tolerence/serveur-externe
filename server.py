@@ -35,17 +35,23 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ------------------------------------------------------------------ config
 def _db_path():
-    """Base SQLite : sur le disque persistant Render (/data) sinon à côté du code."""
+    """Base SQLite : SENTINEL_DB_PATH, sinon disque persistant Render (/data), sinon à côté du code.
+
+    Retourne (chemin, persistant). `persistant` vaut False quand la base est stockée
+    dans le dossier de l'application : sur Render ce stockage est effacé à chaque
+    redémarrage / redéploiement.
+    """
     env = os.environ.get("SENTINEL_DB_PATH")
     if env:
-        return env
+        os.makedirs(os.path.dirname(os.path.abspath(env)), exist_ok=True)
+        return env, True
     data_dir = os.environ.get("SENTINEL_DATA_DIR", "/data")
     if os.path.isdir(data_dir) and os.access(data_dir, os.W_OK):
-        return os.path.join(data_dir, "sentinel.db")
-    return os.path.join(APP_DIR, "sentinel.db")
+        return os.path.join(data_dir, "sentinel.db"), True
+    return os.path.join(APP_DIR, "sentinel.db"), False
 
 
-DB_PATH = _db_path()
+DB_PATH, DB_PERSISTENT = _db_path()
 ONLINE_THRESHOLD = int(os.environ.get("SENTINEL_ONLINE_THRESHOLD", "30"))   # s sans signal => hors ligne
 HEARTBEAT_HINT = int(os.environ.get("SENTINEL_HEARTBEAT_HINT", "10"))       # intervalle conseillé au client
 
@@ -82,6 +88,8 @@ def ensure_db():
     db = sqlite3.connect(DB_PATH, timeout=10)
     db.row_factory = sqlite3.Row
     try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS machines (
@@ -232,6 +240,7 @@ def _ctx(**extra):
         "role": user["role"] if user else "",
         "heartbeat_hint": HEARTBEAT_HINT,
         "threshold": ONLINE_THRESHOLD,
+        "persistent": DB_PERSISTENT,
     }
     ctx.update(extra)
     return ctx
@@ -330,7 +339,8 @@ def logout():
 @app.route("/")
 @login_required
 def panel():
-    return render_template("panel.html", active="machines", **_ctx())
+    session.setdefault("csrf", secrets.token_hex(16))
+    return render_template("panel.html", active="machines", csrf=session["csrf"], **_ctx())
 
 
 @app.route("/api/machines")
@@ -351,6 +361,24 @@ def api_machines():
         heartbeat_hint=HEARTBEAT_HINT,
         machines=machines,
     )
+
+
+@app.route("/api/machines/<machine_id>", methods=["DELETE"])
+@admin_required
+def api_machine_delete(machine_id):
+    token = request.headers.get("X-CSRF-Token", "")
+    good = session.get("csrf") or ""
+    if not token or not good or not secrets.compare_digest(token, good):
+        return jsonify(ok=False, error="jeton CSRF invalide"), 400
+    mid = (machine_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="identifiant invalide"), 400
+    db = get_db()
+    cur = db.execute("DELETE FROM machines WHERE machine_id = ?", (mid,))
+    db.commit()
+    if cur.rowcount == 0:
+        return jsonify(ok=False, error="machine introuvable"), 404
+    return jsonify(ok=True)
 
 
 # ------------------------------------------------------------------ gestion des comptes (admin)
@@ -457,6 +485,9 @@ def not_found(_e):
 
 # ------------------------------------------------------------------ démarrage
 ensure_db()
+print("[sentinel] base de donnees : %s (%s)" % (
+    DB_PATH, "persistante" if DB_PERSISTENT else "TEMPORAIRE - effacee au redemarrage, montez un disque sur /data"
+), flush=True)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)

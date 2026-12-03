@@ -12,6 +12,9 @@
   var searchInput = document.getElementById('search');
   var chipsBox = document.getElementById('chips');
 
+  var table = document.getElementById('machines-table');
+  var IS_ADMIN = table && table.dataset.admin === '1';
+  var CSRF = table ? table.dataset.csrf : '';
   var REFRESH_MS = 5000;
   var state = { machines: [], threshold: 30, offset: 0, lastFetch: 0, connected: false, filter: 'all', q: '' };
   var rows = new Map();   // machine_id -> <tr>
@@ -113,9 +116,37 @@
     var tdIp = cell(tr, 'num');
     var tdDur = cell(tr, 'tnum');
     var tdUp = cell(tr, 'tnum muted');
+    var del = null;
+    if (IS_ADMIN) {
+      var tdAct = cell(tr, 'td-actions');
+      del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'icon-btn row-del';
+      del.setAttribute('aria-label', 'Supprimer cette machine');
+      del.title = 'Supprimer cette machine';
+      del.innerHTML = '<svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>';
+      del.addEventListener('click', function () { deleteMachine(tr.dataset.id, tr._els.name.textContent); });
+      tdAct.appendChild(del);
+    }
 
     tr._els = { dot: dot, stateTxt: stateTxt, name: name, id: id, user: tdUser, os: tdOs, ip: tdIp, dur: tdDur, up: tdUp };
     return tr;
+  }
+
+  async function deleteMachine(id, name) {
+    if (!window.confirm('Supprimer « ' + name + ' » de la liste ?\n\nSi le script tourne encore sur ce PC, il réapparaîtra à son prochain signal.')) return;
+    try {
+      var r = await fetch('/api/machines/' + encodeURIComponent(id), {
+        method: 'DELETE',
+        headers: { 'X-CSRF-Token': CSRF, 'Accept': 'application/json' }
+      });
+      if (r.status === 401) { window.location.href = '/login'; return; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      state.machines = state.machines.filter(function (m) { return m.machine_id !== id; });
+      render();
+    } catch (e) {
+      window.alert('Suppression impossible. Rechargez la page puis réessayez.');
+    }
   }
 
   function updateRow(tr, m, t) {

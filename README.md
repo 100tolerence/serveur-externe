@@ -109,12 +109,25 @@
 
 ---
 
+### Conservation des données
+
+Les machines (y compris hors ligne) et les comptes sont stockés dans une base SQLite.
+Elle n'est conservée après un redémarrage **que si elle se trouve sur le disque persistant** :
+
+- Au démarrage, les logs affichent `base de donnees : /data/sentinel.db (persistante)`.
+- S'ils affichent `TEMPORAIRE`, le disque n'est pas monté : les données sont perdues à chaque
+  redémarrage ou redéploiement, et le panel affiche un bandeau d'avertissement.
+- Solution sur Render : offre **Starter** + disque monté sur `/data` (déjà prévu dans `render.yaml`),
+  ou variable `SENTINEL_DB_PATH` vers un chemin situé sur un volume persistant.
+
 ## 3. Utiliser le panel
 
 - Ouvre l'URL Render (`https://ton-app.onrender.com`) → connexion → **Machines**.
 - Le titre de l'onglet affiche `(en ligne / total)` en continu ; le panel se
   rafraîchit toutes les **5 s**, les compteurs défilent à la **seconde**.
 - Tableau des machines avec recherche (nom, utilisateur, IP, système) et filtres **Tous / En ligne / Hors ligne**.
+- **Supprimer une machine** (admin) : icône corbeille en fin de ligne. Si le script tourne encore
+  sur ce PC, il réapparaîtra à son prochain signal : arrêtez-le d'abord.
 - Onglet **Utilisateurs** (admin uniquement) : créer un compte, changer un mot de
   passe, supprimer un compte. Un **lecteur** consulte, un **admin** gère.
 
