@@ -5,6 +5,7 @@ Sentinel — serveur de supervision (Flask), prévu pour tourner sur Render.
 
 Rôles :
   * Reçoit les heartbeats des PC (POST /api/heartbeat) et les enregistre en SQLite (fichier sur disque).
+  * Transmet au client les commandes en attente (ex. : collecte d'infos système demandée depuis le panel).
   * Aucune persistance voulue : sur Render gratuit, les données sont effacées à chaque redémarrage.
   * Sert le panel web protégé par identifiant + mot de passe.
   * Permet à l'admin de créer / gérer les comptes depuis l'onglet Utilisateurs.
@@ -16,6 +17,7 @@ Lancement en local (test) :
     ADMIN_PASSWORD=test1234 SECRET_KEY=dev python server.py
 """
 
+import json
 import os
 import re
 import secrets
@@ -102,7 +104,29 @@ SCHEMA = (
         created_at    DOUBLE PRECISION NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS commands (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        machine_id   TEXT NOT NULL,
+        command      TEXT NOT NULL,
+        status       TEXT NOT NULL DEFAULT 'pending',
+        result       TEXT NOT NULL DEFAULT '',
+        error        TEXT NOT NULL DEFAULT '',
+        requested_at DOUBLE PRECISION NOT NULL,
+        finished_at  DOUBLE PRECISION NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_commands_machine ON commands(machine_id, command, id)
+    """,
 )
+
+# Catégories que le panel peut demander au client (menu de la fiche PC).
+COMMANDS = {
+    "sysinfo": "Système",
+}
+COMMAND_TTL = 3600          # les commandes de plus d'une heure sont purgées
+COMMAND_TIMEOUT = 600       # 10 min sans réponse du PC => échec
 
 
 def ensure_db():
@@ -114,6 +138,23 @@ def ensure_db():
         _bootstrap_admin(db)
     finally:
         db.close()
+
+
+def _prune_commands(db):
+    """Supprime les commandes trop anciennes (base minuscule, rien à garder)."""
+    db.execute("DELETE FROM commands WHERE requested_at < ?", (time.time() - COMMAND_TTL,))
+
+
+def _expire_stale(db, row):
+    """Passe en erreur une commande en attente sans réponse du PC depuis trop longtemps."""
+    if row is not None and row["status"] == "pending" and time.time() - row["requested_at"] > COMMAND_TIMEOUT:
+        db.execute(
+            "UPDATE commands SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
+            ("Aucune réponse du PC (délai dépassé).", time.time(), row["id"]),
+        )
+        db.commit()
+        row = db.execute("SELECT * FROM commands WHERE id = ?", (row["id"],)).fetchone()
+    return row
 
 
 def _bootstrap_admin(db):
@@ -286,7 +327,129 @@ def api_heartbeat():
         ),
     )
     db.commit()
-    return jsonify(ok=True, server_time=now)
+
+    # Commandes en attente pour ce PC (demandées depuis le panel).
+    pending = db.execute(
+        "SELECT id, command FROM commands WHERE machine_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 5",
+        (mid,),
+    ).fetchall()
+    return jsonify(
+        ok=True,
+        server_time=now,
+        commands=[{"id": r["id"], "type": r["command"]} for r in pending],
+    )
+
+
+@app.route("/api/machines/<machine_id>/command", methods=["POST"])
+@login_required
+def api_machine_command_create(machine_id):
+    """Le panel demande au PC d'exécuter une commande (ex. : sysinfo)."""
+    token = request.headers.get("X-CSRF-Token", "")
+    good = session.get("csrf") or ""
+    if not token or not good or not secrets.compare_digest(token, good):
+        return jsonify(ok=False, error="jeton CSRF invalide"), 400
+
+    mid = (machine_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="identifiant invalide"), 400
+    data = request.get_json(silent=True) or {}
+    command = str(data.get("command") or "").strip().lower()
+    if command not in COMMANDS:
+        return jsonify(ok=False, error="commande inconnue"), 400
+
+    db = get_db()
+    if not db.execute("SELECT 1 FROM machines WHERE machine_id = ?", (mid,)).fetchone():
+        return jsonify(ok=False, error="machine introuvable"), 404
+
+    _prune_commands(db)
+    cur = db.execute(
+        "INSERT INTO commands(machine_id, command, status, requested_at) VALUES(?, ?, 'pending', ?)",
+        (mid, command, time.time()),
+    )
+    db.commit()
+    return jsonify(ok=True, command_id=cur.lastrowid)
+
+
+@app.route("/api/machines/<machine_id>/command", methods=["GET"])
+@login_required
+def api_machine_command_latest(machine_id):
+    """Le panel suit l'avancement de la dernière commande du type demandé."""
+    mid = (machine_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="identifiant invalide"), 400
+    command = (request.args.get("command") or "sysinfo").strip().lower()
+    if command not in COMMANDS:
+        return jsonify(ok=False, error="commande inconnue"), 400
+
+    db = get_db()
+    row = db.execute(
+        "SELECT * FROM commands WHERE machine_id = ? AND command = ? ORDER BY id DESC LIMIT 1",
+        (mid, command),
+    ).fetchone()
+    row = _expire_stale(db, row)
+    if row is None:
+        return jsonify(ok=True, command=None)
+
+    result = {}
+    if row["status"] == "done" and row["result"]:
+        try:
+            result = json.loads(row["result"])
+        except ValueError:
+            result = {}
+    return jsonify(
+        ok=True,
+        command={
+            "id": row["id"],
+            "command": row["command"],
+            "status": row["status"],
+            "result": result,
+            "error": row["error"],
+            "requested_at": row["requested_at"],
+            "finished_at": row["finished_at"],
+        },
+    )
+
+
+@app.route("/api/command-result", methods=["POST"])
+def api_command_result():
+    """Le client renvoie le résultat d'une commande (même modèle ouvert que le heartbeat)."""
+    data = request.get_json(silent=True) or {}
+    mid = str(data.get("machine_id") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+        return jsonify(ok=False, error="machine_id invalide"), 400
+    try:
+        cid = int(data.get("command_id"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="command_id invalide"), 400
+
+    db = get_db()
+    row = db.execute("SELECT id, machine_id, status FROM commands WHERE id = ?", (cid,)).fetchone()
+    if row is None or row["machine_id"] != mid:
+        return jsonify(ok=False, error="commande introuvable"), 404
+    if row["status"] != "pending":
+        return jsonify(ok=False, error="commande déjà traitée"), 409
+
+    if data.get("ok"):
+        result = data.get("result")
+        if not isinstance(result, dict):
+            return jsonify(ok=False, error="résultat invalide"), 400
+        clean = {}
+        for key, value in list(result.items())[:30]:
+            if isinstance(value, str):
+                clean[str(key)[:40]] = value.replace("\r\n", "\n")[:2000]
+            else:
+                clean[str(key)[:40]] = _clean(value, 500)
+        db.execute(
+            "UPDATE commands SET status = 'done', result = ?, finished_at = ? WHERE id = ?",
+            (json.dumps(clean, ensure_ascii=False), time.time(), cid),
+        )
+    else:
+        db.execute(
+            "UPDATE commands SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
+            (_clean(data.get("error"), 600) or "Erreur inconnue.", time.time(), cid),
+        )
+    db.commit()
+    return jsonify(ok=True)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -373,6 +536,7 @@ def api_machine_delete(machine_id):
         return jsonify(ok=False, error="identifiant invalide"), 400
     db = get_db()
     cur = db.execute("DELETE FROM machines WHERE machine_id = ?", (mid,))
+    db.execute("DELETE FROM commands WHERE machine_id = ?", (mid,))
     db.commit()
     if cur.rowcount == 0:
         return jsonify(ok=False, error="machine introuvable"), 404

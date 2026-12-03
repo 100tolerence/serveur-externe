@@ -67,6 +67,39 @@
   <p class="empty-title">Aucune machine enregistrée</p>
   <p class="empty-text">Lancez <code>python client.py</code> sur un poste : il apparaîtra ici en moins de {{ heartbeat_hint }} secondes.</p>
 </div>
+
+<div id="pc-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pcm-title">
+  <div class="modal modal-pc">
+    <div class="modal-head">
+      <div class="pcm-titlebox">
+        <h3 id="pcm-title">—</h3>
+        <p class="pcm-sub" id="pcm-sub">—</p>
+      </div>
+      <button type="button" class="icon-btn" id="pcm-close" aria-label="Fermer la fiche" title="Fermer">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="pcm-body">
+      <nav class="pcm-menu" aria-label="Catégories">
+        <p class="pcm-menu-title">Catégories</p>
+        <button type="button" class="menu-item" data-cat="sysinfo">
+          <svg class="ic" aria-hidden="true"><use href="#i-chip"/></svg><span>Système</span>
+        </button>
+        <button type="button" class="menu-item" disabled title="Disponible bientôt">
+          <svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span>Réseau</span>
+          <span class="soon">Bientôt</span>
+        </button>
+        <button type="button" class="menu-item" disabled title="Disponible bientôt">
+          <svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg><span>Processus</span>
+          <span class="soon">Bientôt</span>
+        </button>
+      </nav>
+      <div class="pcm-content" id="pcm-content">
+        <p class="pcm-hint">Choisissez une catégorie dans le menu pour interroger ce PC.</p>
+      </div>
+    </div>
+  </div>
+</div>
 {% endblock %}
 
 {% block scripts %}
