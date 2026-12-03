@@ -1,3 +1,0 @@
-# Midnight Monitor n'utilise QUE la librairie standard de Python.
-# Aucune dépendance à installer — ce fichier est volontairement vide
-# pour que la commande de build de Render se termine sans erreur.
