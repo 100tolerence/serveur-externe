@@ -131,12 +131,15 @@ SCHEMA = (
 # Categories the panel can request from the client (PC detail menu).
 COMMANDS = {
     "sysinfo": "System",
-    "reseau": "Network",
-    "processus": "Processes",
+    "network": "Network",
+    "processes": "Processes",
     "proc_action": "Process action",
 }
-VIEW_CATEGORIES = ("sysinfo", "reseau", "processus")
+VIEW_CATEGORIES = ("sysinfo", "network", "processes")
 PROCESS_ACTIONS = ("pause", "resume", "stop")
+# Legacy French category names used by earlier versions: accepted on input
+# (API params, stored perms, restore snapshots) and translated to English.
+LEGACY_CATS = {"reseau": "network", "processus": "processes"}
 COMMAND_TTL = 3600          # commands older than one hour are purged
 COMMAND_TIMEOUT = 600       # 10 min without an answer from the PC => failure
 
@@ -155,20 +158,38 @@ def ensure_db():
 
 
 def _migrate_users(db):
-    """Adds the perms column to older local databases (Render starts fresh)."""
+    """Adds the perms column to older local databases and rewrites legacy
+    French category names ('reseau', 'processus') to English in stored perms."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()]
     if "perms" not in cols:
         db.execute("ALTER TABLE users ADD COLUMN perms TEXT NOT NULL DEFAULT '{}'")
     for row in db.execute("SELECT username, perms FROM users").fetchall():
-        if not (row["perms"] or "").strip():
+        raw = (row["perms"] or "").strip()
+        if not raw:
             db.execute("UPDATE users SET perms = '{}' WHERE username = ?", (row["username"],))
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("cats"), list):
+            fixed = [_norm_cat(c) for c in data["cats"]]
+            if fixed != data["cats"]:
+                data["cats"] = fixed
+                db.execute(
+                    "UPDATE users SET perms = ? WHERE username = ?",
+                    (json.dumps(data), row["username"]),
+                )
 
 
 def _migrate_commands(db):
-    """Adds the params column to older local databases (Render starts fresh)."""
+    """Adds the params column to older local databases and renames legacy
+    French command names ('reseau', 'processus') to their English equivalents."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(commands)").fetchall()]
     if "params" not in cols:
         db.execute("ALTER TABLE commands ADD COLUMN params TEXT NOT NULL DEFAULT ''")
+    for legacy, current in LEGACY_CATS.items():
+        db.execute("UPDATE commands SET command = ? WHERE command = ?", (current, legacy))
 
 
 def _prune_commands(db):
@@ -214,8 +235,14 @@ def _bootstrap_admin(db):
 
 
 # ------------------------------------------------------------------ permissions
+def _norm_cat(name):
+    """Maps a legacy (French) category name to the current English one."""
+    return LEGACY_CATS.get(name, name)
+
+
 def _parse_perms(raw):
-    """Reads a user's perms JSON and returns a normalized dict."""
+    """Reads a user's perms JSON, translates legacy French category names
+    and returns a normalized dict."""
     perms = {"cats": [], "delete_machine": False, "proc_actions": False}
     if not raw:
         return perms
@@ -227,7 +254,7 @@ def _parse_perms(raw):
         return perms
     cats = data.get("cats")
     if isinstance(cats, list):
-        perms["cats"] = [c for c in cats if c in VIEW_CATEGORIES]
+        perms["cats"] = [c for c in (_norm_cat(c) for c in cats) if c in VIEW_CATEGORIES]
     perms["delete_machine"] = bool(data.get("delete_machine"))
     perms["proc_actions"] = bool(data.get("proc_actions"))
     return perms
@@ -456,7 +483,7 @@ def api_heartbeat():
     ).fetchall()
     commands = []
     for r in pending:
-        item = {"id": r["id"], "type": r["command"]}
+        item = {"id": r["id"], "type": _norm_cat(r["command"])}
         if r["params"]:
             try:
                 item["params"] = json.loads(r["params"])
@@ -478,7 +505,7 @@ def api_machine_command_create(machine_id):
     if not _valid_machine_id(mid):
         return jsonify(ok=False, error="invalid id"), 400
     data = request.get_json(silent=True) or {}
-    command = str(data.get("command") or "").strip().lower()
+    command = _norm_cat(str(data.get("command") or "").strip().lower())
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
 
@@ -531,7 +558,7 @@ def api_machine_command_latest(machine_id):
     mid = (machine_id or "").strip().lower()
     if not _valid_machine_id(mid):
         return jsonify(ok=False, error="invalid id"), 400
-    command = (request.args.get("command") or "sysinfo").strip().lower()
+    command = _norm_cat((request.args.get("command") or "sysinfo").strip().lower())
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
     if command != "proc_action" and not can_view_cat(user, command):
@@ -615,7 +642,7 @@ def api_machine_command_forget(machine_id):
     mid = (machine_id or "").strip().lower()
     if not _valid_machine_id(mid):
         return jsonify(ok=False, error="invalid id"), 400
-    command = (request.args.get("command") or "").strip().lower()
+    command = _norm_cat((request.args.get("command") or "").strip().lower())
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
     db = get_db()
