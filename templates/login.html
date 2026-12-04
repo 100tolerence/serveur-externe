@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Connexion — Sentinel{% endblock %}
+{% block title %}Sign in — Sentinel{% endblock %}
 
 {% block body %}
 <div class="auth">
@@ -8,8 +8,7 @@
       <svg class="ic ic-lg" aria-hidden="true"><use href="#i-moon"/></svg>
       <span>Sentinel</span>
     </div>
-    <h1 class="auth-title">Connexion</h1>
-    <p class="auth-sub">Accès réservé aux personnes autorisées.</p>
+    <h1 class="auth-title">Sign in</h1>
 
     {% with msgs = get_flashed_messages(with_categories=true) %}
       {% for cat, m in msgs %}
@@ -19,20 +18,20 @@
 
     <form method="post" action="{{ url_for('login', next=request.args.get('next')) }}" class="stack">
       <label class="field">
-        <span class="field-label">Identifiant</span>
+        <span class="field-label">Username</span>
         <input type="text" name="username" autocomplete="username" autofocus required>
       </label>
       <label class="field">
-        <span class="field-label">Mot de passe</span>
+        <span class="field-label">Password</span>
         <div class="pw">
           <input type="password" name="password" id="pw" autocomplete="current-password" required>
-          <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Afficher le mot de passe">
+          <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Show password">
             <svg class="ic eye-on" aria-hidden="true"><use href="#i-eye"/></svg>
             <svg class="ic eye-off" aria-hidden="true"><use href="#i-eye-off"/></svg>
           </button>
         </div>
       </label>
-      <button type="submit" class="btn btn-primary btn-block">Se connecter</button>
+      <button type="submit" class="btn btn-primary btn-block">Sign in</button>
     </form>
   </div>
 </div>

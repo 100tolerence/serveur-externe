@@ -9,18 +9,18 @@
       <span class="brand-mark">{{ ic('moon') }}</span>
       <span class="brand-name">Sentinel</span>
     </a>
-    <nav class="nav" aria-label="Navigation principale">
+    <nav class="nav" aria-label="Main navigation">
       <a href="/" class="nav-item {% if active == 'machines' %}active{% endif %}">{{ ic('monitor') }}<span>Machines</span></a>
       {% if role == 'admin' %}
-      <a href="/utilisateurs" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Utilisateurs</span></a>
+      <a href="/users" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
       {% endif %}
     </nav>
     <div class="side-foot">
       <div class="who">
         <span class="who-name">{{ username }}</span>
-        <span class="who-role">{{ 'Administrateur' if role == 'admin' else 'Lecteur' }}</span>
+        <span class="who-role">{{ 'Administrator' if role == 'admin' else 'Viewer' }}</span>
       </div>
-      <a class="icon-btn" href="/logout" title="Se déconnecter" aria-label="Se déconnecter">{{ ic('logout') }}</a>
+      <a class="icon-btn" href="/logout" title="Log out" aria-label="Log out">{{ ic('logout') }}</a>
     </div>
   </aside>
 
@@ -36,18 +36,15 @@
     <main class="content">
       {% block content %}{% endblock %}
     </main>
-
-    <footer class="foot">
-      Intervalle de signal : {{ heartbeat_hint }} s &nbsp;·&nbsp; Seuil hors ligne : {{ threshold }} s
-    </footer>
   </div>
 </div>
 
+<script src="{{ url_for('static', filename='common.js') }}"></script>
 <script>
   (function () {
     var el = document.getElementById('clock');
     if (!el) return;
-    var fmt = new Intl.DateTimeFormat('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    var fmt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     function tick() { el.textContent = fmt.format(new Date()); }
     tick();
     setInterval(tick, 1000);

@@ -1,8 +1,0 @@
-__pycache__/
-*.pyc
-data/
-sentinel.db*
-.venv/
-venv/
-*.log
-.DS_Store
