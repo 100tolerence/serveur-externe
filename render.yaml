@@ -1,5 +1,5 @@
-# Blueprint Render — déploie Sentinel (offre gratuite, sans base de données ni sauvegarde)
-# New + -> Blueprint -> choisis ce dépôt GitHub
+# Render blueprint - deploys Sentinel (free plan, no database add-on needed)
+# New + -> Blueprint -> pick this GitHub repository
 services:
   - type: web
     name: sentinel
@@ -12,8 +12,12 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: SECRET_KEY
-        generateValue: true   # clé de session générée et conservée par Render
+        generateValue: true   # session key generated and kept by Render
       - key: ADMIN_USERNAME
         value: admin
       - key: ADMIN_PASSWORD
-        sync: false           # Render te demandera la valeur au déploiement
+        sync: false           # Render asks for the value at deploy time
+      - key: SENTINEL_KEEP_ALIVE
+        value: "1"            # self-ping every 10 min so the free instance never spins down
+      - key: SENTINEL_USERS
+        sync: false           # optional: name:password:role[:perms];... re-created at every boot

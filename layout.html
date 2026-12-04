@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% macro ic(name) -%}
+<svg class="ic" aria-hidden="true"><use href="#i-{{ name }}"/></svg>
+{%- endmacro %}
+{% block body %}
+<div class="app">
+  <aside class="side">
+    <a class="brand" href="/">
+      <span class="brand-mark">{{ ic('moon') }}</span>
+      <span class="brand-name">Sentinel</span>
+    </a>
+    <nav class="nav" aria-label="Main navigation">
+      <a href="/" class="nav-item {% if active == 'machines' %}active{% endif %}">{{ ic('monitor') }}<span>Machines</span></a>
+      {% if role == 'admin' %}
+      <a href="/utilisateurs" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
+      {% endif %}
+    </nav>
+    <div class="side-foot">
+      <div class="who">
+        <span class="who-name">{{ username }}</span>
+        <span class="who-role">{{ 'Administrator' if role == 'admin' else 'Reader' }}</span>
+      </div>
+      <a class="icon-btn" href="/logout" title="Sign out" aria-label="Sign out">{{ ic('logout') }}</a>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="head">
+      <div>
+        <h1 class="head-title">{% block heading %}Sentinel{% endblock %}</h1>
+        <p class="head-sub">{% block subheading %}{% endblock %}</p>
+      </div>
+      <time class="clock" id="clock">--:--:--</time>
+    </header>
+
+    <main class="content">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+
+<script>
+  (function () {
+    var el = document.getElementById('clock');
+    if (!el) return;
+    var fmt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    function tick() { el.textContent = fmt.format(new Date()); }
+    tick();
+    setInterval(tick, 1000);
+  })();
+</script>
+{% endblock %}
