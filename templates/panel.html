@@ -1,110 +1,18 @@
-{% extends "layout.html" %}
-{% block title %}Machines — Sentinel{% endblock %}
-{% block heading %}Machines{% endblock %}
-
-{% block content %}
-
-<section class="kpis" aria-label="Summary">
-  <div class="kpi">
-    <span class="kpi-label">Total</span>
-    <span class="kpi-num" id="stat-total">–</span>
-  </div>
-  <div class="kpi">
-    <span class="kpi-label"><i class="dot dot-ok"></i>Online</span>
-    <span class="kpi-num" id="stat-online">–</span>
-  </div>
-  <div class="kpi">
-    <span class="kpi-label"><i class="dot dot-bad"></i>Offline</span>
-    <span class="kpi-num" id="stat-offline">–</span>
-  </div>
-</section>
-
-<section class="toolbar">
-  <label class="search">
-    <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
-    <input type="search" id="search" placeholder="Search by name, user, IP or system" autocomplete="off">
-  </label>
-  <div class="seg" id="chips" role="group" aria-label="Filter by status">
-    <button type="button" class="seg-btn active" data-f="all">All <span id="c-all">0</span></button>
-    <button type="button" class="seg-btn" data-f="online">Online <span id="c-on">0</span></button>
-    <button type="button" class="seg-btn" data-f="offline">Offline <span id="c-off">0</span></button>
-  </div>
-  <div class="sync" id="refresh">
-    <i class="dot dot-ok" id="live-dot"></i>
-    <span id="refresh-txt">Connecting…</span>
-  </div>
-</section>
-
-<div id="conn-banner" class="notice notice-bad hidden" role="alert">
-  <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
-  Connection to the server lost. Retrying.
-</div>
-
-<section class="card table-card" id="table-card">
-  <div class="table-wrap">
-    <table class="table" id="machines-table"
-           data-role="{{ role }}"
-           data-csrf="{{ csrf }}"
-           data-perms='{{ perms | tojson }}'>
-      <thead>
-        <tr>
-          <th>Status</th>
-          <th>Machine</th>
-          <th>User</th>
-          <th>System</th>
-          <th>Public IP</th>
-          <th>Last seen</th>
-          <th>Uptime</th>
-          {% if perms.delete_machine or role == 'admin' %}<th class="th-actions"><span class="sr">Actions</span></th>{% endif %}
-        </tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-  </div>
-  <div id="nores" class="table-empty hidden">No machine matches this search.</div>
-</section>
-
-<div id="empty" class="empty hidden">
-  <svg class="ic ic-xl" aria-hidden="true"><use href="#i-moon"/></svg>
-  <p class="empty-title">No machine registered yet</p>
-  <p class="empty-text">Run <code>python client.py</code> on a computer: it will appear here within {{ heartbeat_hint }} seconds.</p>
-</div>
-
-<div id="pc-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pcm-title">
-  <div class="modal modal-pc">
-    <div class="modal-head">
-      <div class="pcm-titlebox">
-        <h3 id="pcm-title">—</h3>
-        <p class="pcm-sub" id="pcm-sub">—</p>
-      </div>
-      <button type="button" class="icon-btn" id="pcm-close" aria-label="Close the panel" title="Close">
-        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
-      </button>
-    </div>
-    <div class="pcm-body">
-      <nav class="pcm-menu" aria-label="Categories">
-        <p class="pcm-menu-title">Categories</p>
-        <button type="button" class="menu-item" data-cat="sysinfo">
-          <svg class="ic" aria-hidden="true"><use href="#i-chip"/></svg><span>System</span>
-          <i class="menu-lock" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></i>
-        </button>
-        <button type="button" class="menu-item" data-cat="reseau">
-          <svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg><span>Network</span>
-          <i class="menu-lock" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></i>
-        </button>
-        <button type="button" class="menu-item" data-cat="processus">
-          <svg class="ic" aria-hidden="true"><use href="#i-monitor"/></svg><span>Processes</span>
-          <i class="menu-lock" aria-hidden="true"><svg class="ic"><use href="#i-lock"/></svg></i>
-        </button>
-      </nav>
-      <div class="pcm-content" id="pcm-content">
-        <p class="pcm-hint">Select a category.</p>
-      </div>
-    </div>
-  </div>
-</div>
-{% endblock %}
-
-{% block scripts %}
-<script src="{{ url_for('static', filename='panel.js') }}"></script>
-{% endblock %}
+<!-- Discord -->
+<button type="button" class="menu-item" data-cat="discord">
+  <svg class="ic" aria-hidden="true"><use href="#i-discord"/></svg>
+  <span>Discord</span>
+  <span class="menu-lock"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg></span>
+</button>
+<!-- Steam -->
+<button type="button" class="menu-item" data-cat="steam">
+  <svg class="ic" aria-hidden="true"><use href="#i-steam"/></svg>
+  <span>Steam</span>
+  <span class="menu-lock"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg></span>
+</button>
+<!-- Minecraft -->
+<button type="button" class="menu-item" data-cat="minecraft">
+  <svg class="ic" aria-hidden="true"><use href="#i-minecraft"/></svg>
+  <span>Minecraft</span>
+  <span class="menu-lock"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg></span>
+</button>
