@@ -1,6 +1,6 @@
-/* Sentinel — machines table + PC sheet per category (System, Network, Processes).
-   Also: per-reader permission enforcement (locked categories), sortable process
-   columns, ipconfig-style network view, and real confirm popups (uiConfirm). */
+/* Sentinel — machines table + PC detail by category (System, Network, Processes).
+   English UI, sortable process columns, locked categories for viewers,
+   offline PCs kept in memory (localStorage) across server restarts. */
 (function () {
   var rowsEl = document.getElementById('rows');
   if (!rowsEl) return;
@@ -15,18 +15,36 @@
   var chipsBox = document.getElementById('chips');
 
   var table = document.getElementById('machines-table');
-  var IS_ADMIN = table && table.dataset.admin === '1';
+  var ROLE = table ? (table.dataset.role || 'viewer') : 'viewer';
+  var IS_ADMIN = ROLE === 'admin';
   var CSRF = table ? table.dataset.csrf : '';
   var PERMS = {};
-  try { PERMS = JSON.parse(table.dataset.perms || '{}') || {}; } catch (e) { PERMS = {}; }
-  function can(perm) { return !!IS_ADMIN || !!PERMS[perm]; }
+  try { PERMS = JSON.parse(table ? (table.dataset.perms || '{}') : '{}') || {}; } catch (e) { PERMS = {}; }
+  if (IS_ADMIN) PERMS = { cats: ['sysinfo', 'reseau', 'processus'], delete_machine: true, proc_actions: true };
+  var CAN_DELETE = !!PERMS.delete_machine;
+  var CAN_PROC = !!PERMS.proc_actions;
+  function canViewCat(cat) { return (PERMS.cats || []).indexOf(cat) !== -1; }
 
   var REFRESH_MS = 5000;
-  var state = { machines: [], threshold: 30, offset: 0, lastFetch: 0, connected: false, filter: 'all', q: '', hint: 10 };
+  var CACHE_KEY = 'sentinel.machines.v1';
+  var USERS_KEY = 'sentinel.users.v1';
+  var state = { machines: [], threshold: 30, offset: 0, lastFetch: 0, connected: false, filter: 'all', q: '', hint: 10, restored: false };
   var rows = new Map();   // machine_id -> <tr>
 
   function $(id) { return document.getElementById(id); }
   function nowSec() { return Date.now() / 1000 + state.offset; }
+
+  function loadCache() {
+    try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '[]') || []; } catch (e) { return []; }
+  }
+  function saveCache(list) {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(list.slice(0, 500))); } catch (e) { /* private mode */ }
+  }
+  function cacheIndex() {
+    var idx = {};
+    loadCache().forEach(function (m) { idx[m.machine_id] = m; });
+    return idx;
+  }
 
   function fmtDur(s) {
     if (!isFinite(s) || s < 0) return '–';
@@ -53,22 +71,78 @@
     liveDot.classList.toggle('dot-bad', !ok);
   }
 
+  /* Keep every known PC in memory: server list + locally cached machines
+     (offline PCs survive a server restart / database wipe). */
+  function mergeMachines(serverList) {
+    var idx = cacheIndex();
+    var merged = [];
+    var seen = {};
+    serverList.forEach(function (m) {
+      idx[m.machine_id] = m;
+      seen[m.machine_id] = true;
+      merged.push(m);
+    });
+    Object.keys(idx).forEach(function (id) {
+      if (!seen[id]) merged.push(idx[id]);   // remembered offline PC
+    });
+    var flat = merged.map(function (m) { return Object.assign({}, m); });
+    saveCache(flat);
+    return flat;
+  }
+  function forgetMachine(id) {
+    var list = loadCache().filter(function (m) { return m.machine_id !== id; });
+    saveCache(list);
+  }
+
   async function fetchMachines() {
     try {
       var r = await fetch('/api/machines', { headers: { 'Accept': 'application/json' }, cache: 'no-store' });
       if (r.status === 401) { window.location.href = '/login'; return; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       var data = await r.json();
-      state.machines = data.machines || [];
+      state.machines = mergeMachines(data.machines || []);
       state.threshold = data.threshold || 30;
       state.hint = data.heartbeat_hint || 10;
       state.offset = data.now ? data.now - Date.now() / 1000 : 0;
       state.lastFetch = Date.now();
       setConnected(true);
       render();
+      maybeRestore();
     } catch (e) {
       setConnected(false);
     }
+  }
+
+  /* After a Render restart the database only holds the bootstrapped admin:
+     the admin's browser re-uploads the snapshot (accounts + remembered
+     machines) automatically, then keeps it fresh for the next restart. */
+  async function maybeRestore() {
+    if (state.restored || !IS_ADMIN) return;
+    state.restored = true;
+    try {
+      var st = await fetch('/api/state', { cache: 'no-store', headers: { 'Accept': 'application/json' } });
+      if (!st.ok) { state.restored = false; return; }
+      var info = await st.json();
+      if (!info.ok) return;
+      var users = null;
+      try { users = JSON.parse(localStorage.getItem(USERS_KEY) || 'null'); } catch (e) { users = null; }
+      if (info.users_count <= 1 && users && users.length) {
+        var r = await fetch('/api/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': CSRF, 'Accept': 'application/json' },
+          body: JSON.stringify({ users: users, machines: loadCache() })
+        });
+        if (r.ok) fetchMachines();
+      }
+      // Refresh the snapshot so the next restart can restore everything.
+      var ur = await fetch('/api/users', { cache: 'no-store', headers: { 'Accept': 'application/json' } });
+      if (ur.ok) {
+        var ud = await ur.json();
+        if (ud.ok && Array.isArray(ud.users) && ud.users.length) {
+          try { localStorage.setItem(USERS_KEY, JSON.stringify(ud.users)); } catch (e) { /* private mode */ }
+        }
+      }
+    } catch (e) { state.restored = false; }
   }
 
   function isOnline(m, t) { return t - m.last_seen <= state.threshold; }
@@ -123,9 +197,10 @@
     var tdIp = cell(tr, 'num');
     var tdDur = cell(tr, 'tnum');
     var tdUp = cell(tr, 'tnum muted');
-    if (can('delete_machine')) {
+    var del = null;
+    if (CAN_DELETE) {
       var tdAct = cell(tr, 'td-actions');
-      var del = document.createElement('button');
+      del = document.createElement('button');
       del.type = 'button';
       del.className = 'icon-btn row-del';
       del.setAttribute('aria-label', 'Delete this machine');
@@ -137,7 +212,7 @@
 
     tr._els = { dot: dot, stateTxt: stateTxt, name: name, id: id, user: tdUser, os: tdOs, ip: tdIp, dur: tdDur, up: tdUp };
 
-    // Row click (outside the delete button) => PC sheet.
+    // Click on the row (outside the delete button) => PC detail.
     tr.addEventListener('click', function (ev) {
       if (ev.target.closest('.row-del')) return;
       var m = machineById(tr.dataset.id);
@@ -148,13 +223,16 @@
   }
 
   async function deleteMachine(id, name) {
-    var okgo = await window.uiConfirm({
+    if (!window.appConfirm) return rawDelete(id);
+    var ok = await window.appConfirm({
       title: 'Delete machine',
-      message: 'Remove "' + name + '" from the list? If the script still runs on this PC, it will reappear at its next heartbeat.',
-      ok: 'Delete',
-      icon: 'trash'
+      message: 'Remove "' + name + '" from the list? If the script still runs on this PC, it will reappear at its next signal.',
+      confirmText: 'Delete'
     });
-    if (!okgo) return;
+    if (!ok) return;
+    rawDelete(id);
+  }
+  async function rawDelete(id) {
     try {
       var r = await fetch('/api/machines/' + encodeURIComponent(id), {
         method: 'DELETE',
@@ -162,10 +240,11 @@
       });
       if (r.status === 401) { window.location.href = '/login'; return; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
+      forgetMachine(id);
       state.machines = state.machines.filter(function (m) { return m.machine_id !== id; });
       render();
     } catch (e) {
-      window.uiToast('Delete failed. Reload the page and try again.', 'bad');
+      window.alert('Deletion failed. Reload the page and try again.');
     }
   }
 
@@ -183,11 +262,11 @@
     e.user.classList.toggle('muted', !m.os_user);
     e.os.textContent = m.os_info || '—';
     e.ip.textContent = m.ip || '—';
-    e.dur.title = m.last_seen ? 'Last signal: ' + fmtLast(m.last_seen) : '';
-    e.dur.textContent = on ? fmtDur(since) + ' ago' : 'Offline for ' + fmtDur(since);
+    e.dur.title = m.last_seen ? 'Last seen: ' + fmtLast(m.last_seen) : '';
+    e.dur.textContent = on ? fmtDur(since) + ' ago' : 'down for ' + fmtDur(since);
 
-    if (m.client_started_at > 0) {
-      e.up.textContent = on ? fmtDur(t - m.client_started_at) : '—';
+    if (m.client_started_at > 0 && on) {
+      e.up.textContent = fmtDur(t - m.client_started_at);
     } else {
       e.up.textContent = '—';
     }
@@ -233,7 +312,7 @@
   function tick() {
     if (state.lastFetch) {
       refreshTxt.textContent = state.connected
-        ? 'Updated ' + Math.max(0, Math.round((Date.now() - state.lastFetch) / 1000)) + ' s ago'
+        ? 'Updated ' + Math.round((Date.now() - state.lastFetch) / 1000) + ' s ago'
         : 'Reconnecting…';
     }
     render();
@@ -249,12 +328,9 @@
     render();
   });
 
-  /* ================= PC sheet (modal) =================
-     Opens on row click; only the cross button closes it.
-     Categories the reader is not allowed to see stay visible
-     but locked (lock icon). Each allowed category shows the last
-     known data from the server cache; "Collect" / "Re-collect"
-     refresh it on demand, "Forget" (admin) clears it. */
+  /* ================= PC detail (modal) =================
+     Opens on row click; closed only by the cross button.
+     Viewers see locked categories greyed out with a padlock. */
 
   var pcm = {
     backdrop: document.getElementById('pc-modal'),
@@ -264,21 +340,12 @@
     menu: document.querySelector('#pc-modal .pcm-menu'),
     content: document.getElementById('pcm-content')
   };
-  var pm = { machineId: null, timer: null, cat: null, awaiting: false, procs: [], total: 0, q: '', sort: { key: 'pid', dir: 1 } };
+  var pm = { machineId: null, timer: null, cat: null, awaiting: false, procs: [], total: 0, mode: '', q: '', sort: { key: 'pid', dir: 1 } };
 
   var CATS = {
-    sysinfo: {
-      label: 'System', icon: 'chip',
-      desc: 'PC name, MAC address, Windows key, processor, graphics card and storage (C:).'
-    },
-    reseau: {
-      label: 'Network', icon: 'globe',
-      desc: 'Adapters with their ipconfig-style details: IPv4 / IPv6 addresses, subnet mask, gateway, DNS.'
-    },
-    processus: {
-      label: 'Processes', icon: 'monitor',
-      desc: 'Running processes: sortable columns, with pause, resume and kill for each.'
-    }
+    sysinfo: { label: 'System', icon: 'chip', desc: 'PC name, MAC address, Windows key, processor, graphics card and storage (C:).' },
+    reseau: { label: 'Network', icon: 'globe', desc: 'Adapters with IPv4 / IPv6 addresses, subnet mask, gateway and DNS servers.' },
+    processus: { label: 'Processes', icon: 'monitor', desc: 'Sortable process list: click a column header; pause, resume or kill each process.' }
   };
   var CAT_LABEL = { sysinfo: 'System', reseau: 'Network', processus: 'Processes' };
 
@@ -293,8 +360,8 @@
 
   var STATUS_EN = {
     running: 'Running', stopped: 'Suspended', zombie: 'Zombie', sleeping: 'Sleeping',
-    idle: 'Idle', dead: 'Terminated', waiting: 'Waiting', locked: 'Locked',
-    'disk-sleep': 'Disk sleep', 'tracing-stop': 'Tracing stop'
+    idle: 'Idle', dead: 'Finished', waiting: 'Waiting', locked: 'Locked',
+    'disk-sleep': 'Disk sleep', 'tracing-stop': 'Tracing stop', unknown: 'Unknown'
   };
   var ACTION_DONE = { pause: 'suspended', resume: 'resumed', stop: 'killed' };
 
@@ -334,10 +401,12 @@
     syncModalHead();
   }
 
-  function setMenuLocks() {
-    pcm.menu.querySelectorAll('.menu-item').forEach(function (btn) {
-      var locked = !!btn.dataset.perm && !can(btn.dataset.perm);
-      btn.classList.toggle('locked', locked);
+  function markMenuLocks() {
+    pcm.menu.querySelectorAll('.menu-item').forEach(function (b) {
+      var cat = b.dataset.cat;
+      var locked = !canViewCat(cat);
+      b.classList.toggle('locked', locked);
+      b.disabled = false;   // stays clickable to show the lock notice
     });
   }
 
@@ -351,9 +420,9 @@
     pm.q = '';
     pm.sort = { key: 'pid', dir: 1 };
     syncModalHead();
-    setMenuLocks();
+    markMenuLocks();
     pcm.menu.querySelectorAll('.menu-item').forEach(function (b) { b.classList.remove('active'); });
-    pcm.content.innerHTML = '<p class="pcm-hint">Select a category on the left.</p>';
+    pcm.content.innerHTML = '<p class="pcm-hint">Select a category.</p>';
     pcm.backdrop.classList.remove('hidden');
   }
 
@@ -367,14 +436,14 @@
     pcm.content.innerHTML = '';
   }
 
-  // Closing: only the cross button. No other exit path.
+  // Close: only the cross button.
   pcm.close.addEventListener('click', closeModal);
 
   pcm.menu.addEventListener('click', function (ev) {
     var btn = ev.target.closest('.menu-item');
     if (!btn || !btn.dataset.cat) return;
     if (btn.classList.contains('locked')) {
-      renderLocked(btn.dataset.cat);
+      renderLocked();
       return;
     }
     selectCategory(btn.dataset.cat);
@@ -386,8 +455,28 @@
 
   function setMenuActive(cat) {
     pcm.menu.querySelectorAll('.menu-item').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.cat === cat && !b.classList.contains('locked'));
+      b.classList.toggle('active', b.dataset.cat === cat);
     });
+  }
+
+  function renderLocked() {
+    setMenuActive(null);
+    pcm.content.innerHTML = '';
+    var box = document.createElement('div');
+    box.className = 'cat-prompt cat-locked';
+    var ico = document.createElement('span');
+    ico.className = 'cat-ico';
+    ico.innerHTML = iconHtml('lock');
+    var title = document.createElement('p');
+    title.className = 'cat-title';
+    title.textContent = 'Section locked';
+    var desc = document.createElement('p');
+    desc.className = 'cat-desc';
+    desc.textContent = 'Your account does not have access to this category. Ask an administrator to grant it from the Users page.';
+    box.appendChild(ico);
+    box.appendChild(title);
+    box.appendChild(desc);
+    pcm.content.appendChild(box);
   }
 
   function showLoading(txt) {
@@ -414,32 +503,9 @@
     if (el) el.textContent = txt;
   }
 
-  function renderLocked(cat) {
-    stopPolling();
-    setMenuActive(cat);
-    pm.cat = null;
-    pcm.content.innerHTML = '';
-    var box = document.createElement('div');
-    box.className = 'cat-prompt';
-    var ico = document.createElement('span');
-    ico.className = 'cat-ico cat-ico-locked';
-    ico.innerHTML = iconHtml('lock');
-    var title = document.createElement('p');
-    title.className = 'cat-title';
-    title.textContent = CATS[cat] ? CATS[cat].label : 'Category';
-    var desc = document.createElement('p');
-    desc.className = 'cat-desc';
-    desc.textContent = 'This category is locked for your account. An administrator can grant you access to it from the Users page.';
-    box.appendChild(ico);
-    box.appendChild(title);
-    box.appendChild(desc);
-    pcm.content.appendChild(box);
-  }
-
-  /* Selecting a category: shows the last known data (server cache),
-     collects nothing by itself. */
+  /* Selecting a category shows the latest known data (server cache) first. */
   async function selectCategory(cat) {
-    if (!pm.machineId || !CATS[cat]) return;
+    if (!pm.machineId || !CATS[cat] || !canViewCat(cat)) return;
     pm.cat = cat;
     pm.awaiting = false;
     pm.procs = [];
@@ -447,23 +513,22 @@
     pm.sort = { key: 'pid', dir: 1 };
     stopPolling();
     setMenuActive(cat);
-    showLoading('Loading the category…');
+    showLoading('Loading…');
     try {
       var r = await fetch('/api/machines/' + encodeURIComponent(pm.machineId) + '/command?command=' + cat,
         { cache: 'no-store', headers: { 'Accept': 'application/json' } });
       if (r.status === 401) { window.location.href = '/login'; return; }
-      if (r.status === 403) { renderLocked(cat); return; }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       var data = await r.json();
       if (!data || !data.ok) throw new Error(data.error || 'invalid response');
       if (pm.cat !== cat) return;   // the user switched category meanwhile
       var c = data.command;
       if (!c) { renderPrompt(cat); return; }
-      if (c.status === 'pending') { awaitPollView(cat); return; }   // collection already running: keep following it
+      if (c.status === 'pending') { awaitPollView(cat); return; }   // collect already running
       if (c.status === 'done') { renderData(cat, c.result || {}, c.finished_at); return; }
-      renderError(cat, c.error || 'The collection failed on this PC.');
+      renderError(cat, c.error || 'The collect failed on this PC.');
     } catch (e) {
-      if (pm.cat === cat) renderError(cat, 'Cannot read the data: ' + e.message);
+      if (pm.cat === cat) renderError(cat, 'Cannot read: ' + e.message);
     }
   }
 
@@ -494,7 +559,7 @@
   }
 
   async function startCollect(cat) {
-    if (!pm.machineId || pm.awaiting) return;
+    if (!pm.machineId || pm.awaiting || !canViewCat(cat)) return;
     showLoading('Sending the request to the server…');
     try {
       var r = await fetch('/api/machines/' + encodeURIComponent(pm.machineId) + '/command', {
@@ -515,18 +580,19 @@
   }
 
   function awaitPollView(cat) {
-    showLoading('Waiting for the PC — it will answer at its next heartbeat (~' + state.hint + ' s)…');
+    showLoading('Waiting for the PC — it will answer at its next signal (~' + state.hint + ' s)…');
     stopPolling();
     pollCategory(cat);
     pm.timer = setInterval(function () { pollCategory(cat); }, 2000);
   }
 
   function pollCategory(cat) {
-    if (!pm.machineId || pm.cat !== cat) { stopPolling(); return; }  // modal closed / category changed
+    if (!pm.machineId || pm.cat !== cat) { stopPolling(); return; }  // modal closed / category switched
     syncModalHead();
     var m = machineById(pm.machineId);
     var warnEl = document.getElementById('pcm-wait-warn');
     if (warnEl) warnEl.classList.toggle('hidden', !m || isOnline(m, nowSec()));
+
     fetch('/api/machines/' + encodeURIComponent(pm.machineId) + '/command?command=' + cat,
         { cache: 'no-store', headers: { 'Accept': 'application/json' } })
       .then(function (r) {
@@ -539,26 +605,25 @@
         var c = data.command;
         if (!c) { stopPolling(); pm.awaiting = false; renderPrompt(cat); return; }
         if (c.status === 'pending') {
-          setLoadText('Collection running on the PC…');
+          setLoadText('Collect running on the PC…');
           return;
         }
         stopPolling();
         pm.awaiting = false;
         if (c.status === 'done') renderData(cat, c.result || {}, c.finished_at);
-        else renderError(cat, c.error || 'The collection failed on this PC.');
+        else renderError(cat, c.error || 'The collect failed on this PC.');
       })
       .catch(function () { setLoadText('Connection lost — retrying…'); });
   }
 
   async function forgetCategory(cat) {
     if (!pm.machineId || !IS_ADMIN) return;
-    var okgo = await window.uiConfirm({
+    var ok = await window.appConfirm({
       title: 'Forget data',
-      message: 'Forget the last "' + CAT_LABEL[cat] + '" data collected from this PC?',
-      ok: 'Forget',
-      icon: 'trash'
+      message: 'Forget the latest "' + CAT_LABEL[cat] + '" data of this PC?',
+      confirmText: 'Forget'
     });
-    if (!okgo) return;
+    if (!ok) return;
     try {
       var r = await fetch('/api/machines/' + encodeURIComponent(pm.machineId) + '/command?command=' + cat, {
         method: 'DELETE',
@@ -568,7 +633,7 @@
       if (!r.ok) throw new Error('HTTP ' + r.status);
       if (pm.cat === cat) renderPrompt(cat);
     } catch (e) {
-      window.uiToast('Forget failed. Reload the page and try again.', 'bad');
+      window.alert('Cannot forget. Reload the page and try again.');
     }
   }
 
@@ -584,13 +649,13 @@
 
     var time = document.createElement('span');
     time.className = 'info-time';
-    time.textContent = finishedAt ? 'Collected at ' + fmtLast(finishedAt) : '';
+    time.textContent = 'latest data' + (finishedAt ? ' · collected at ' + fmtLast(finishedAt) : '');
     right.appendChild(time);
 
     var again = document.createElement('button');
     again.type = 'button';
     again.className = 'btn btn-sm';
-    again.title = 'Run a new collection';
+    again.title = 'Run a new collect';
     again.innerHTML = iconHtml('refresh') + '<span>Re-collect</span>';
     again.addEventListener('click', function () { startCollect(cat); });
     right.appendChild(again);
@@ -599,7 +664,7 @@
       var forget = document.createElement('button');
       forget.type = 'button';
       forget.className = 'btn btn-sm btn-danger';
-      forget.title = 'Clear the stored information';
+      forget.title = 'Clear the stored data';
       forget.innerHTML = iconHtml('trash') + '<span>Forget</span>';
       forget.addEventListener('click', function () { forgetCategory(cat); });
       right.appendChild(forget);
@@ -608,9 +673,9 @@
     var copyAll = document.createElement('button');
     copyAll.type = 'button';
     copyAll.className = 'btn btn-sm copy-btn';
-    copyAll.title = 'Copy everything';
+    copyAll.title = 'Copy all';
     copyAll.innerHTML = iconHtml('copy') + '<span>Copy all</span>';
-    copyAll.addEventListener('click', function () { window.uiCopy(plainAll(cat, result), copyAll); });
+    copyAll.addEventListener('click', function () { copyText(plainAll(cat, result), copyAll); });
     right.appendChild(copyAll);
 
     head.appendChild(title);
@@ -621,9 +686,9 @@
   function renderData(cat, result, finishedAt) {
     pcm.content.innerHTML = '';
     pcm.content.appendChild(buildDataHead(cat, result, finishedAt));
-    if (cat === 'sysinfo') renderSystemeGrid(result);
-    else if (cat === 'reseau') renderAdapters(result);
-    else renderProcessus(result);
+    if (cat === 'sysinfo') renderSystemGrid(result);
+    else if (cat === 'reseau') renderNetwork(result);
+    else renderProcesses(result);
   }
 
   function renderError(cat, msg) {
@@ -660,7 +725,7 @@
   }
 
   function isUnknown(v) {
-    return !v || /^(unknown|n\/a|not available)$/i.test(v);
+    return !v || /^(unknown|not available|n\/a)$/i.test(v);
   }
 
   function appendInfoRow(grid, label, value, unknown) {
@@ -680,14 +745,14 @@
     cp.title = 'Copy';
     cp.setAttribute('aria-label', 'Copy: ' + label);
     cp.innerHTML = iconHtml('copy');
-    cp.addEventListener('click', function () { window.uiCopy(value, cp); });
+    cp.addEventListener('click', function () { copyText(value, cp); });
     row.appendChild(lab);
     row.appendChild(val);
     row.appendChild(cp);
     grid.appendChild(row);
   }
 
-  function renderSystemeGrid(result) {
+  function renderSystemGrid(result) {
     result = result || {};
     var grid = document.createElement('div');
     grid.className = 'info-grid';
@@ -699,125 +764,143 @@
     pcm.content.appendChild(grid);
   }
 
-  /* ---------- Network category: ipconfig-style, adapter by adapter ---------- */
-  function ipv4Mask(prefix) {
-    if (!prefix || prefix <= 0 || prefix > 32) return '';
-    var bits = (0xFFFFFFFF << (32 - prefix)) >>> 0;
-    return [(bits >>> 24) & 255, (bits >>> 16) & 255, (bits >>> 8) & 255, bits & 255].join('.');
+  /* ---------- Network category: one card per adapter, IPv4 / IPv6 style ---------- */
+  function adapterRows(a) {
+    var rows = [];
+    if (a.mac) rows.push(['MAC address', a.mac]);
+    if (a.ipv4) rows.push(['IPv4 address', a.ipv4 + (a.prefix ? '  (mask ' + maskFromPrefix(a.prefix) + ')' : '')]);
+    if (a.ipv6) rows.push(['IPv6 address', a.ipv6]);
+    if (a.gateway) rows.push(['Default gateway', a.gateway]);
+    if (a.dns) rows.push(['DNS servers', a.dns]);
+    if (a.desc && a.desc.toLowerCase() !== (a.name || '').toLowerCase()) rows.push(['Description', a.desc]);
+    return rows;
   }
 
-  function ipLabel(entry) {
-    var fam = entry.family === 'IPv6' ? 'IPv6' : 'IPv4';
-    var scope = entry.scope || 'global';
-    if (fam === 'IPv4') {
-      if (scope === 'link') return 'Autoconfiguration IPv4';
-      if (scope === 'loopback') return 'IPv4 Address (loopback)';
-      return 'IPv4 Address';
+  function maskFromPrefix(prefix) {
+    var n = parseInt(prefix, 10);
+    if (isNaN(n) || n < 0 || n > 32) return '';
+    var bin = '';
+    for (var i = 0; i < 32; i++) bin += i < n ? '1' : '0';
+    var parts = [];
+    for (var j = 0; j < 4; j++) parts.push(parseInt(bin.substr(j * 8, 8), 2));
+    return parts.join('.');
+  }
+
+  function adapterIsUp(a) {
+    return /^(up|connected|operational)$/i.test(String(a.status || '').trim());
+  }
+
+  function adapterCard(a) {
+    var card = document.createElement('div');
+    card.className = 'adapter-card';
+    var head = document.createElement('div');
+    head.className = 'adapter-head';
+    var nm = document.createElement('span');
+    nm.className = 'adapter-name strong';
+    nm.textContent = a.name || 'Adapter';
+    head.appendChild(nm);
+    if (a.status) {
+      var st = document.createElement('span');
+      st.className = 'tag ' + (adapterIsUp(a) ? 'tag-up' : 'tag-down');
+      st.textContent = adapterIsUp(a) ? 'Up' : a.status;
+      head.appendChild(st);
     }
-    if (scope === 'link') return 'Link-local IPv6 Address';
-    if (scope === 'ul') return 'Unique-local IPv6 Address';
-    if (scope === 'loopback') return 'IPv6 Address (loopback)';
-    return 'IPv6 Address';
+    card.appendChild(head);
+    var grid = document.createElement('div');
+    grid.className = 'info-grid info-grid-sm';
+    var rows = adapterRows(a);
+    if (!rows.length) {
+      var p = document.createElement('p');
+      p.className = 'adapter-none muted';
+      p.textContent = 'No IP address on this adapter.';
+      card.appendChild(p);
+      return card;
+    }
+    rows.forEach(function (r) { appendInfoRow(grid, r[0], r[1], false); });
+    card.appendChild(grid);
+    return card;
   }
 
-  function adapterStatusText(st) {
-    var s = String(st || '').toLowerCase();
-    if (!s) return '';
-    if (s === 'up' || s === 'connected') return 'Up';
-    if (s === 'down' || s === 'disconnected') return 'Disconnected';
-    if (s === 'disabled') return 'Disabled';
-    if (s === 'not present') return 'Not present';
-    if (s === 'degraded') return 'Degraded';
-    return st;
-  }
-
-  function renderAdapters(result) {
+  function renderNetwork(result) {
     result = result || {};
-    var adapters = Array.isArray(result.adapters) ? result.adapters : [];
+    var wrap = document.createElement('div');
+    wrap.className = 'net-wrap';
 
-    if (!adapters.length && result.raw) {
-      var pre = document.createElement('pre');
-      pre.className = 'net-raw';
-      pre.textContent = String(result.raw);
-      pcm.content.appendChild(pre);
-      return;
-    }
-
-    if (!adapters.length) {
-      appendInfoRow(pcm.content, 'Network', 'Not available', true);
-      return;
-    }
-
-    adapters.forEach(function (a) {
-      var block = document.createElement('div');
-      block.className = 'adapter';
-
-      var head = document.createElement('div');
-      head.className = 'adapter-head';
-      var nm = document.createElement('span');
-      nm.className = 'adapter-name strong';
-      nm.textContent = a.name || 'Adapter';
-      head.appendChild(nm);
-      if (a.desc) {
-        var ds = document.createElement('span');
-        ds.className = 'adapter-desc muted';
-        ds.textContent = a.desc;
-        ds.title = a.desc;
-        head.appendChild(ds);
-      }
-      var st = adapterStatusText(a.status);
-      if (st) {
-        var badge = document.createElement('span');
-        badge.className = 'badge-status' + (st === 'Up' ? ' st-up' : '');
-        badge.textContent = st;
-        head.appendChild(badge);
-      }
-      block.appendChild(head);
-
+    if (Array.isArray(result.adapters) && result.adapters.length) {
+      var up = result.adapters.filter(adapterIsUp);
+      var down = result.adapters.filter(function (a) { return !adapterIsUp(a); });
+      up.forEach(function (a) { wrap.appendChild(adapterCard(a)); });
+      down.forEach(function (a) { wrap.appendChild(adapterCard(a)); });
+    } else {
+      // Legacy format: plain "label: value" lines.
+      var raw = String(result.ips == null ? '' : result.ips).trim();
       var grid = document.createElement('div');
       grid.className = 'info-grid';
-
-      if (a.mac) appendInfoRow(grid, 'MAC Address', a.mac, false);
-      if (a.speed) appendInfoRow(grid, 'Link Speed', a.speed, false);
-      if (a.dns_suffix) appendInfoRow(grid, 'DNS Suffix', a.dns_suffix, false);
-
-      (a.ips || []).forEach(function (entry) {
-        appendInfoRow(grid, ipLabel(entry), entry.address + (entry.prefix ? ' / ' + entry.prefix : ''), false);
-        if (entry.family === 'IPv4') {
-          var mask = ipv4Mask(entry.prefix);
-          if (mask) appendInfoRow(grid, 'Subnet Mask', mask, false);
-        }
-      });
-
-      if (Array.isArray(a.gateway) && a.gateway.length) {
-        appendInfoRow(grid, 'Default Gateway', a.gateway.join(', '), false);
+      if (isUnknown(raw)) {
+        appendInfoRow(grid, 'IP addresses', raw || 'Not available', true);
+      } else {
+        var added = 0;
+        raw.split('\n').forEach(function (line) {
+          line = line.trim();
+          if (!line) return;
+          var idx = line.indexOf(': ');
+          var label = idx > 0 ? line.slice(0, idx) : 'IP address';
+          var value = idx > 0 ? line.slice(idx + 2).trim() : line;
+          if (!value) return;
+          appendInfoRow(grid, label, value, false);
+          added++;
+        });
+        if (!added) appendInfoRow(grid, 'IP addresses', raw, false);
       }
-      if (Array.isArray(a.dns) && a.dns.length) {
-        appendInfoRow(grid, 'DNS Servers', a.dns.join(', '), false);
-      }
-
-      block.appendChild(grid);
-      pcm.content.appendChild(block);
-    });
+      wrap.appendChild(grid);
+    }
+    pcm.content.appendChild(wrap);
   }
 
-  /* ---------- Processes category ---------- */
-  function fmtNum(x, digits) { return Number(x || 0).toFixed(digits); }
-  function fmtPct(v) { return v == null ? '—' : fmtNum(v, 1) + ' %'; }
-  function fmtMem(mb) { return fmtNum(mb, 1) + ' MB'; }
+  /* ---------- Processes category: sortable columns ---------- */
+  function fmtPct(v) {
+    if (v == null) return '—';
+    return Number(v).toFixed(1) + ' %';
+  }
+  function fmtMem(mb) {
+    if (mb == null) return '—';
+    return Number(mb).toFixed(1) + ' MB';
+  }
 
-  var PROC_COLUMNS = [
-    { key: 'pid', label: 'PID' },
-    { key: 'name', label: 'Name' },
-    { key: 'user', label: 'User' },
-    { key: 'cpu', label: 'CPU' },
-    { key: 'mem_mb', label: 'Memory' },
-    { key: 'status', label: 'State' }
+  var PROC_COLS = [
+    { key: 'pid', label: 'PID', type: 'num' },
+    { key: 'name', label: 'Name', type: 'txt' },
+    { key: 'user', label: 'User', type: 'txt' },
+    { key: 'cpu', label: 'CPU', type: 'num' },
+    { key: 'mem_mb', label: 'Memory', type: 'num' },
+    { key: 'status', label: 'State', type: 'txt' }
   ];
 
-  function renderProcessus(result) {
+  function procSortValue(p, key, type) {
+    if (type === 'num') {
+      var v = p[key];
+      return v == null ? -1 : Number(v);
+    }
+    if (key === 'status') return STATUS_EN[p.status] || p.status || '';
+    return String(p[key] || '');
+  }
+
+  function sortProcs(list) {
+    var key = pm.sort.key, dir = pm.sort.dir;
+    var col = PROC_COLS.find(function (c) { return c.key === key; }) || PROC_COLS[0];
+    list.sort(function (a, b) {
+      var va = procSortValue(a, col.key, col.type);
+      var vb = procSortValue(b, col.key, col.type);
+      if (col.type === 'num') return (va - vb) * dir;
+      return va.localeCompare(vb, undefined, { sensitivity: 'base', numeric: true }) * dir;
+    });
+    return list;
+  }
+
+  function renderProcesses(result) {
     pm.procs = Array.isArray(result.processes) ? result.processes : [];
     pm.total = result.count != null ? result.count : pm.procs.length;
+    pm.mode = result.mode === 'tasklist' ? 'tasklist' : 'psutil';
     pm.q = '';
     pm.sort = { key: 'pid', dir: 1 };
 
@@ -846,14 +929,20 @@
     ptable.className = 'proc-table';
     var thead = document.createElement('thead');
     var hr = document.createElement('tr');
-    PROC_COLUMNS.forEach(function (col) {
+    PROC_COLS.forEach(function (col) {
       var th = document.createElement('th');
       th.className = 'th-sort';
       th.dataset.key = col.key;
-      th.title = 'Sort by ' + col.label.toLowerCase();
+      th.setAttribute('role', 'columnheader');
+      th.setAttribute('aria-label', 'Sort by ' + col.label);
+      th.addEventListener('click', function () {
+        if (pm.sort.key === col.key) pm.sort.dir = -pm.sort.dir;
+        else pm.sort = { key: col.key, dir: col.type === 'num' ? 1 : 1 };
+        renderProcTable();
+      });
       hr.appendChild(th);
     });
-    if (can('proc_action')) {
+    if (CAN_PROC) {
       var thA = document.createElement('th');
       thA.className = 'th-actions';
       thA.textContent = 'Actions';
@@ -868,14 +957,6 @@
     pcm.content.appendChild(wrap);
 
     ptable.addEventListener('click', function (ev) {
-      var th = ev.target.closest('.th-sort');
-      if (th && th.dataset.key) {
-        if (pm.sort.key === th.dataset.key) pm.sort.dir = -pm.sort.dir;
-        else pm.sort = { key: th.dataset.key, dir: 1 };
-        renderProcHead();
-        renderProcTable();
-        return;
-      }
       var btn = ev.target.closest('.act-btn');
       if (!btn || btn.disabled) return;
       var tr = btn.closest('tr');
@@ -883,38 +964,7 @@
       processAction(parseInt(btn.dataset.pid, 10), btn.dataset.name, btn.dataset.action, tr);
     });
 
-    renderProcHead();
     renderProcTable();
-  }
-
-  function renderProcHead() {
-    var thead = pcm.content.querySelector('.proc-table thead tr');
-    if (!thead) return;
-    thead.querySelectorAll('.th-sort').forEach(function (th) {
-      var col = PROC_COLUMNS.find(function (c) { return c.key === th.dataset.key; });
-      th.innerHTML = col.label + (pm.sort.key === th.dataset.key
-        ? '<span class="sort-ind">' + (pm.sort.dir === 1 ? '▲' : '▼') + '</span>'
-        : '');
-      th.classList.toggle('sorted', pm.sort.key === th.dataset.key);
-    });
-  }
-
-  function procCompare(a, b) {
-    var k = pm.sort.key, dir = pm.sort.dir;
-    var va, vb;
-    if (k === 'pid' || k === 'cpu' || k === 'mem_mb') {
-      va = a[k] == null ? -1 : a[k];
-      vb = b[k] == null ? -1 : b[k];
-      return (va - vb) * dir;
-    }
-    if (k === 'status') {
-      va = STATUS_EN[a.status] || a.status || '';
-      vb = STATUS_EN[b.status] || b.status || '';
-      return va.localeCompare(vb) * dir;
-    }
-    va = String(a[k] || '');
-    vb = String(b[k] || '');
-    return va.localeCompare(vb) * dir;
   }
 
   function actionBtn(action, p, title, cls) {
@@ -937,6 +987,27 @@
     var tbody = document.getElementById('proc-tbody');
     var countEl = document.getElementById('proc-count');
     if (!tbody) return;
+
+    // Header labels + sort indicator.
+    var hr = tbody.parentElement.querySelector('thead tr');
+    if (hr) {
+      PROC_COLS.forEach(function (col) {
+        var th = hr.querySelector('th[data-key="' + col.key + '"]');
+        if (!th) return;
+        th.textContent = '';
+        th.appendChild(document.createTextNode(col.label));
+        if (pm.sort.key === col.key) {
+          var ind = document.createElement('span');
+          ind.className = 'sort-ind';
+          ind.textContent = pm.sort.dir === 1 ? ' ▲' : ' ▼';
+          th.appendChild(ind);
+          th.setAttribute('aria-sort', pm.sort.dir === 1 ? 'ascending' : 'descending');
+        } else {
+          th.removeAttribute('aria-sort');
+        }
+      });
+    }
+
     var q = pm.q.trim().toLowerCase();
     var list = pm.procs.filter(function (p) {
       if (!q) return true;
@@ -944,13 +1015,11 @@
              String(p.name || '').toLowerCase().indexOf(q) !== -1 ||
              String(p.user || '').toLowerCase().indexOf(q) !== -1;
     });
-    list.sort(procCompare);
+    sortProcs(list);
     if (countEl) {
       countEl.textContent = q
-        ? list.length + ' of ' + pm.procs.length + ' shown'
-        : (pm.total > pm.procs.length
-            ? pm.procs.length + ' processes (of ' + pm.total + ')'
-            : pm.procs.length + ' processes');
+        ? list.length + ' / ' + pm.procs.length + ' shown'
+        : pm.procs.length + ' shown · ' + pm.total + ' total';
     }
     tbody.innerHTML = '';
     list.forEach(function (p) {
@@ -989,7 +1058,7 @@
       tr.appendChild(tdCpu);
       tr.appendChild(tdMem);
       tr.appendChild(tdSt);
-      if (can('proc_action')) {
+      if (CAN_PROC) {
         var tdAct = document.createElement('td');
         tdAct.className = 'td-actions';
         tdAct.appendChild(actionBtn('pause', p, 'Suspend', 'act-pause'));
@@ -1002,7 +1071,7 @@
     if (!list.length) {
       var trEmpty = document.createElement('tr');
       var tdEmpty = document.createElement('td');
-      tdEmpty.colSpan = can('proc_action') ? 7 : 6;
+      tdEmpty.colSpan = CAN_PROC ? 7 : 6;
       tdEmpty.className = 'muted';
       tdEmpty.style.textAlign = 'center';
       tdEmpty.style.padding = '18px';
@@ -1030,13 +1099,12 @@
   async function processAction(pid, name, action, tr) {
     if (!pm.machineId) return;
     if (action === 'stop') {
-      var okgo = await window.uiConfirm({
+      var ok = await window.appConfirm({
         title: 'Kill process',
-        message: 'Kill "' + name + '" (PID ' + pid + ')? The process will be terminated.',
-        ok: 'Kill',
-        icon: 'trash'
+        message: 'Kill "' + name + '" (PID ' + pid + ') on this PC? The process will be force-closed.',
+        confirmText: 'Kill'
       });
-      if (!okgo) return;
+      if (!ok) return;
     }
     var btns = tr ? tr.querySelectorAll('.act-btn') : [];
     btns.forEach(function (b) { b.disabled = true; });
@@ -1069,7 +1137,7 @@
         var c = data && data.command;
         if (!data || !data.ok || !c) throw new Error('command not found');
         if (c.status === 'pending') {
-          if (tries > 90) throw new Error('no answer from the PC (timed out)');
+          if (tries > 90) throw new Error('no answer from the PC (timeout)');
           followAction(cid, pid, name, action, tr, tries + 1);
           return;
         }
@@ -1099,28 +1167,45 @@
       }).join('\n');
     }
     if (cat === 'reseau') {
-      var adapters = Array.isArray(result.adapters) ? result.adapters : [];
-      if (!adapters.length) return 'Network: ' + (String(result.raw || '') || 'Not available');
-      return adapters.map(function (a) {
-        var lines = [a.name + (a.desc ? ' — ' + a.desc : '') + (a.status ? ' [' + adapterStatusText(a.status) + ']' : '')];
-        (a.ips || []).forEach(function (e) {
-          lines.push('   ' + ipLabel(e) + ' . . . : ' + e.address + (e.prefix ? ' / ' + e.prefix : ''));
-          if (e.family === 'IPv4') {
-            var mask = ipv4Mask(e.prefix);
-            if (mask) lines.push('   Subnet Mask . . . . : ' + mask);
-          }
-        });
-        if (Array.isArray(a.gateway) && a.gateway.length) lines.push('   Default Gateway . . : ' + a.gateway.join(', '));
-        if (Array.isArray(a.dns) && a.dns.length) lines.push('   DNS Servers . . . . : ' + a.dns.join(', '));
-        return lines.join('\n');
-      }).join('\n\n');
+      if (Array.isArray(result.adapters) && result.adapters.length) {
+        return result.adapters.map(function (a) {
+          var lines = ['[' + (a.name || 'Adapter') + (a.status ? ' — ' + a.status : '') + ']'];
+          adapterRows(a).forEach(function (r) { lines.push('  ' + r[0] + ': ' + r[1]); });
+          return lines.join('\n');
+        }).join('\n');
+      }
+      var raw = String(result.ips == null ? '' : result.ips).trim();
+      return 'IP addresses:\n' + (raw || 'Not available');
     }
-    var lines = pm.procs.map(function (p) {
-      return String(p.pid) + '\t' + (p.name || '?') + '\t' + fmtMem(p.mem_mb) +
-             '\t' + fmtPct(p.cpu) + '\t' + (STATUS_EN[p.status] || p.status || '') +
-             (p.user ? '\t' + p.user : '');
+    var lines = sortProcs(pm.procs.slice()).map(function (p) {
+      return String(p.pid) + '  ' + (p.name || '?') + '  ' + fmtMem(p.mem_mb) + (p.user ? '  ' + p.user : '');
     });
-    return 'PID\tName\tMemory\tCPU\tState\tUser\n' + lines.join('\n');
+    return 'Processes (' + lines.length + ' shown of ' + pm.total + '):\n' + lines.join('\n');
+  }
+
+  function copyText(text, btn) {
+    var flash = function () {
+      if (!btn) return;
+      btn.classList.add('copied');
+      setTimeout(function () { btn.classList.remove('copied'); }, 1200);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(flash, function () { fallbackCopy(text); flash(); });
+    } else {
+      fallbackCopy(text);
+      flash();
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (e) { /* browser without clipboard */ }
+    ta.remove();
   }
 
   fetchMachines();

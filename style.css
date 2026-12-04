@@ -1,4 +1,4 @@
-/* Sentinel — admin interface. Neutral, dense, no effects. */
+/* Sentinel — admin interface. Neutral, dense, no gimmicks. */
 :root {
   --bg: #0e1013;
   --surface: #14171c;
@@ -92,7 +92,7 @@ use { pointer-events: none; }
 
 .content { flex: 1; padding: 24px 32px; display: flex; flex-direction: column; gap: 16px; }
 
-/* ---------- KPIs ---------- */
+/* ---------- KPI cards ---------- */
 .kpis {
   display: grid; grid-template-columns: repeat(3, 1fr);
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r);
@@ -106,7 +106,7 @@ use { pointer-events: none; }
 .dot-ok { background: var(--ok); }
 .dot-bad { background: var(--bad); }
 
-/* ---------- toolbar ---------- */
+/* ---------- barre d'outils ---------- */
 .toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .search { position: relative; flex: 1 1 280px; max-width: 420px; display: block; }
 .search .ic { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--dim); }
@@ -125,7 +125,7 @@ use { pointer-events: none; }
 
 .sync { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; }
 
-/* ---------- fields & buttons ---------- */
+/* ---------- champs & boutons ---------- */
 input, select {
   width: 100%; height: 34px; padding: 0 11px;
   font: inherit; color: var(--text);
@@ -168,7 +168,7 @@ select { appearance: none; padding-right: 30px;
 .btn-sm { height: 28px; padding: 0 10px; font-size: 13px; }
 .btn-block { width: 100%; }
 
-/* ---------- cards & tables ---------- */
+/* ---------- cartes & tableaux ---------- */
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); }
 .card-head { padding: 12px 18px; border-bottom: 1px solid var(--line); }
 .card-head h2 { font-size: 14px; font-weight: 600; }
@@ -227,7 +227,7 @@ select { appearance: none; padding-right: 30px;
 .empty-title { font-weight: 600; font-size: 15px; }
 .empty-text { color: var(--muted); max-width: 420px; }
 
-/* ---------- modal ---------- */
+/* ---------- modale ---------- */
 .modal-backdrop { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgba(5, 6, 8, .7); }
 .modal { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line-2); border-radius: 8px; box-shadow: 0 20px 50px rgba(0, 0, 0, .5); }
 .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 12px 18px; border-bottom: 1px solid var(--line); }
@@ -268,11 +268,11 @@ select { appearance: none; padding-right: 30px;
 .row-del { color: var(--dim); }
 .row-del:hover { color: var(--bad); border-color: rgba(229, 89, 79, .4); background: rgba(229, 89, 79, .08); }
 
-/* ---------- clickable rows (PC sheet) ---------- */
+/* ---------- clickable rows (PC detail) ---------- */
 .table tbody tr[data-id] { cursor: pointer; }
 .table tbody tr[data-id]:active td { background: rgba(255, 255, 255, .04); }
 
-/* ---------- PC sheet (modal) ---------- */
+/* ---------- PC detail (modal) ---------- */
 .modal-pc { max-width: 840px; max-height: calc(100vh - 40px); overflow: auto; }
 .modal-pc .modal-head { padding: 14px 14px 14px 18px; }
 .pcm-titlebox { min-width: 0; }
@@ -319,7 +319,7 @@ select { appearance: none; padding-right: 30px;
 
 .copy-btn.copied { color: var(--ok) !important; border-color: rgba(76, 183, 130, .5) !important; background: rgba(76, 183, 130, .08) !important; }
 
-/* ---------- PC sheet: categories ---------- */
+/* ---------- PC detail: categories ---------- */
 .cat-prompt {
   display: flex; flex-direction: column; align-items: center; gap: 12px;
   text-align: center; padding: 46px 16px;
@@ -370,63 +370,7 @@ select { appearance: none; padding-right: 30px;
 .act-stop:hover:not(:disabled) { color: var(--bad); border-color: rgba(229, 89, 79, .4); background: rgba(229, 89, 79, .08); }
 #proc-notice:empty { display: none; }
 
-/* ---------- sortable process columns ---------- */
-.proc-table th.th-sort { cursor: pointer; user-select: none; }
-.proc-table th.th-sort:hover { color: var(--text); }
-.proc-table th.th-sort.sorted { color: var(--text); }
-.proc-table th .sort-ind { margin-left: 5px; font-size: 9px; color: var(--focus); }
-
-/* ---------- locked categories (readers) ---------- */
-.menu-item .ic-lock { display: none; margin-left: auto; width: 13px; height: 13px; color: var(--dim); }
-.menu-item.locked { color: var(--dim); }
-.menu-item.locked .ic-lock { display: block; }
-.menu-item.locked.active { background: none; }
-.cat-ico-locked { color: var(--dim); border-style: dashed; }
-
-/* ---------- adapter cards (Network) ---------- */
-.adapter {
-  border: 1px solid var(--line); border-radius: var(--r);
-  background: var(--surface); overflow: hidden;
-}
-.adapter + .adapter { margin-top: 12px; }
-.adapter-head {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 9px 12px; background: var(--raised); border-bottom: 1px solid var(--line);
-}
-.adapter-name { font-size: 13px; }
-.adapter-desc {
-  font-size: 12px; min-width: 0; max-width: 380px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.adapter-head .badge-status { margin-left: auto; }
-.badge-status.st-up { color: var(--ok); border-color: rgba(76, 183, 130, .45); background: rgba(76, 183, 130, .08); }
-.adapter .info-grid { border: 0; border-radius: 0; background: transparent; }
-.net-raw {
-  margin: 0; padding: 12px; font-family: var(--mono); font-size: 12px; line-height: 1.55;
-  color: var(--text); background: var(--bg); border: 1px solid var(--line);
-  border-radius: var(--r); white-space: pre-wrap; word-break: break-all; max-height: 46vh; overflow: auto;
-}
-
-/* ---------- permissions modal (Users) ---------- */
-.check {
-  display: flex; align-items: center; gap: 10px;
-  font-size: 13.5px; color: var(--text); cursor: pointer;
-}
-.check input { width: 15px; height: 15px; accent-color: var(--focus); cursor: pointer; flex: none; }
-.check span { user-select: none; }
-.perms-help { color: var(--muted); font-size: 12.5px; }
-
-/* ---------- confirm popup ---------- */
-.confirm-backdrop { z-index: 90; }
-.modal-confirm { max-width: 380px; }
-.confirm-body { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
-.confirm-line { display: flex; align-items: flex-start; gap: 10px; }
-.confirm-ico { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 8px; background: rgba(229, 89, 79, .1); color: var(--bad); }
-.confirm-ico .ic { width: 17px; height: 17px; }
-.confirm-msg { margin: 0; padding-top: 7px; font-size: 13.5px; line-height: 1.55; color: var(--text); word-break: break-word; }
-.confirm-ok { color: var(--bad); }
-
-/* ---------- PC sheet: narrow widths (after base styles, so the cascade keeps them) ---------- */
+/* ---------- PC detail: narrow widths (after base styles, else the cascade overrides them) ---------- */
 @media (max-width: 860px) {
   .modal-pc { max-width: 560px; }
   .pcm-body { grid-template-columns: 1fr; }
@@ -460,3 +404,56 @@ select { appearance: none; padding-right: 30px;
   .proc-table { min-width: 540px; }
   .proc-wrap { max-height: 52vh; }
 }
+
+/* ---------- sortable process columns ---------- */
+.th-sort { cursor: pointer; user-select: none; }
+.th-sort:hover { color: var(--text); }
+.sort-ind { color: var(--focus); font-size: 9px; }
+
+/* ---------- locked categories (viewer) ---------- */
+.menu-item.locked { color: var(--dim); }
+.menu-item.locked:hover { background: rgba(229, 89, 79, .05); color: var(--muted); }
+.menu-item .menu-lock { display: none; margin-left: auto; color: var(--dim); }
+.menu-item.locked .menu-lock { display: inline-grid; place-items: center; }
+.menu-item.locked .menu-lock .ic { width: 13px; height: 13px; }
+.cat-locked .cat-ico { color: var(--bad); border-color: rgba(229, 89, 79, .4); background: rgba(229, 89, 79, .06); }
+
+/* ---------- network adapters ---------- */
+.net-wrap { display: flex; flex-direction: column; gap: 10px; }
+.adapter-card { border: 1px solid var(--line); border-radius: var(--r); background: var(--bg); overflow: hidden; }
+.adapter-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; background: var(--raised); border-bottom: 1px solid var(--line);
+}
+.adapter-name { font-size: 13px; }
+.adapter-head .tag { margin-left: 0; }
+.tag-up { color: var(--ok); border-color: rgba(76, 183, 130, .4); background: rgba(76, 183, 130, .07); }
+.tag-down { color: var(--dim); }
+.adapter-none { padding: 10px 12px; margin: 0; font-size: 12.5px; }
+.info-grid-sm .info-row { padding: 7px 12px; }
+
+/* ---------- permission tags (users page) ---------- */
+.tag-perm { color: #9ac2ef; border-color: rgba(91, 141, 239, .4); background: rgba(91, 141, 239, .07); }
+.tag-none { color: var(--dim); font-style: italic; }
+.tag-full { color: var(--ok); border-color: rgba(76, 183, 130, .4); background: rgba(76, 183, 130, .07); }
+
+/* ---------- permissions modal ---------- */
+.perm-check {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r);
+  font-size: 13px; color: var(--muted); cursor: pointer;
+}
+.perm-check:hover { border-color: var(--line-2); background: var(--raised); }
+.perm-check input { margin-top: 3px; accent-color: var(--focus); }
+.perm-check:has(input:checked) { border-color: rgba(91, 141, 239, .45); background: rgba(91, 141, 239, .06); color: var(--text); }
+
+/* ---------- styled confirm dialog ---------- */
+.confirm-backdrop { z-index: 90; }
+.modal-confirm { max-width: 420px; }
+.confirm-danger .modal-head { border-bottom-color: rgba(229, 89, 79, .35); }
+.confirm-ico { display: inline-grid; place-items: center; margin-right: 9px; color: var(--focus); }
+.confirm-ico.is-bad { color: var(--bad); }
+.confirm-body { padding: 18px; }
+.confirm-msg { color: var(--muted); line-height: 1.6; margin-bottom: 14px; word-break: break-word; }
+.btn-danger-solid { background: var(--bad); border-color: var(--bad); color: #fff; }
+.btn-danger-solid:hover { background: #ef6d63; border-color: #ef6d63; color: #fff; }

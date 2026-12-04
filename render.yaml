@@ -1,4 +1,4 @@
-# Render blueprint - deploys Sentinel (free plan, no database add-on needed)
+# Render blueprint — deploys Sentinel (free plan, no database, no backup needed)
 # New + -> Blueprint -> pick this GitHub repository
 services:
   - type: web
@@ -16,8 +16,4 @@ services:
       - key: ADMIN_USERNAME
         value: admin
       - key: ADMIN_PASSWORD
-        sync: false           # Render asks for the value at deploy time
-      - key: SENTINEL_KEEP_ALIVE
-        value: "1"            # self-ping every 10 min so the free instance never spins down
-      - key: SENTINEL_USERS
-        sync: false           # optional: name:password:role[:perms];... re-created at every boot
+        sync: false           # Render will ask you the value at deploy time

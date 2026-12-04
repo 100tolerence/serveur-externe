@@ -11,7 +11,7 @@
 
 <section class="card">
   <div class="card-head"><h2>Create an account</h2></div>
-  <form method="post" action="/utilisateurs/creer" class="card-body form-grid">
+  <form method="post" action="/users/create" class="card-body form-grid">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label class="field">
       <span class="field-label">Username</span>
@@ -30,7 +30,7 @@
     <label class="field">
       <span class="field-label">Role</span>
       <select name="role">
-        <option value="viewer" selected>Reader</option>
+        <option value="viewer" selected>Viewer</option>
         <option value="admin">Administrator</option>
       </select>
     </label>
@@ -46,6 +46,7 @@
         <tr>
           <th>Username</th>
           <th>Role</th>
+          <th>Permissions</th>
           <th>Created</th>
           <th class="th-actions">Actions</th>
         </tr>
@@ -57,21 +58,31 @@
             <span class="strong">{{ u.username }}</span>
             {% if u.username == username %}<span class="tag">You</span>{% endif %}
           </td>
-          <td>{{ 'Administrator' if u.role == 'admin' else 'Reader' }}</td>
+          <td>{{ 'Administrator' if u.role == 'admin' else 'Viewer' }}</td>
+          <td>
+            {% if u.role == 'admin' %}
+              <span class="tag tag-full">Full access</span>
+            {% else %}
+              {% if u.perms.cats %}
+                {% for c in u.perms.cats %}<span class="tag tag-perm">{{ {'sysinfo': 'System', 'reseau': 'Network', 'processus': 'Processes'}[c] }}</span>{% endfor %}
+              {% else %}<span class="tag tag-none">No category</span>{% endif %}
+              {% if u.perms.delete_machine %}<span class="tag tag-perm">Delete machines</span>{% endif %}
+              {% if u.perms.proc_actions %}<span class="tag tag-perm">Process control</span>{% endif %}
+            {% endif %}
+          </td>
           <td class="cell-date" data-epoch="{{ u.created_at }}">…</td>
           <td class="td-actions">
             <button type="button" class="btn btn-sm act-pw" data-user="{{ u.username }}">
               <svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Password
             </button>
-            {% if u.role != 'admin' %}
-            <button type="button" class="btn btn-sm act-perms" data-user="{{ u.username }}" data-perms="{{ u.perms_json }}">
+            {% if u.role == 'viewer' %}
+            <button type="button" class="btn btn-sm act-perms" data-user="{{ u.username }}"
+                    data-perms='{{ u.perms | tojson }}'>
               <svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg>Permissions
             </button>
             {% endif %}
             {% if u.username != username %}
-            <form method="post" action="/utilisateurs/supprimer" class="inline"
-                  data-confirm-title="Delete account"
-                  data-confirm-message='Permanently delete the account "{{ u.username }}"?'>
+            <form method="post" action="/users/delete" class="inline" data-confirm='Permanently delete the account "{{ u.username }}"?'>
               <input type="hidden" name="csrf" value="{{ csrf }}">
               <input type="hidden" name="username" value="{{ u.username }}">
               <button type="submit" class="btn btn-sm btn-danger"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
@@ -85,13 +96,13 @@
   </div>
 </section>
 
-<div class="modal-backdrop hidden" id="modal-pw" role="dialog" aria-modal="true" aria-labelledby="modal-pw-title">
+<div class="modal-backdrop hidden" id="modal-pw" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal">
     <div class="modal-head">
-      <h3 id="modal-pw-title">Change password</h3>
+      <h3 id="modal-title">Change password</h3>
       <button type="button" class="icon-btn" id="modal-pw-close" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
-    <form method="post" action="/utilisateurs/motdepasse" class="stack modal-body">
+    <form method="post" action="/users/password" class="stack modal-body">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="username" id="modal-pw-user" value="">
       <p class="modal-user">Account: <strong id="modal-pw-name">—</strong></p>
@@ -116,18 +127,34 @@
 <div class="modal-backdrop hidden" id="modal-perms" role="dialog" aria-modal="true" aria-labelledby="modal-perms-title">
   <div class="modal">
     <div class="modal-head">
-      <h3 id="modal-perms-title">Permissions</h3>
+      <h3 id="modal-perms-title">Viewer permissions</h3>
       <button type="button" class="icon-btn" id="modal-perms-close" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
-    <form id="perms-form" class="stack modal-body">
+    <form method="post" action="/users/permissions" class="stack modal-body">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" id="modal-perms-user" value="">
       <p class="modal-user">Account: <strong id="modal-perms-name">—</strong></p>
-      <p class="perms-help">A reader can always see the machine list. Tick what this reader may also do.</p>
-      <input type="hidden" id="modal-perms-user" value="">
-      <label class="check"><input type="checkbox" data-perm="view_sysinfo"><span>View the System category</span></label>
-      <label class="check"><input type="checkbox" data-perm="view_reseau"><span>View the Network category</span></label>
-      <label class="check"><input type="checkbox" data-perm="view_processus"><span>View the Processes category</span></label>
-      <label class="check"><input type="checkbox" data-perm="proc_action"><span>Control processes (pause / resume / kill)</span></label>
-      <label class="check"><input type="checkbox" data-perm="delete_machine"><span>Delete machines</span></label>
+      <p class="modal-user">A viewer without permission only sees the machine list.</p>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="sysinfo">
+        <span>System — PC name, Windows key, CPU, GPU, storage</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="reseau">
+        <span>Network — IP addresses, MAC, adapters</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="processus">
+        <span>Processes — running process list (read-only)</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="proc_actions" value="1">
+        <span>Control processes — pause, resume, kill</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="delete_machine" value="1">
+        <span>Delete machines from the list</span>
+      </label>
       <div class="modal-actions">
         <button type="button" class="btn" id="modal-perms-cancel">Cancel</button>
         <button type="submit" class="btn btn-primary">Save</button>
@@ -138,6 +165,5 @@
 {% endblock %}
 
 {% block scripts %}
-<script src="{{ url_for('static', filename='ui.js') }}"></script>
 <script src="{{ url_for('static', filename='users.js') }}"></script>
 {% endblock %}

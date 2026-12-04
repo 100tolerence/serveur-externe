@@ -3,35 +3,21 @@
 """
 Sentinel — supervision server (Flask), designed to run on Render.
 
-What it does:
-  * Receives heartbeats from the PCs (POST /api/heartbeat) and stores them
-    in a SQLite database file on disk.
-  * Delivers pending commands to the clients (collect system / network /
-    process information, or act on a process: pause / resume / kill) and
-    stores the results until the panel reads them.
-  * Serves the web panel protected by username + password, with roles:
-    admins have full access, "readers" only see the machine list plus the
-    categories / actions an admin explicitly granted them (System, Network,
-    Processes, process control, machine deletion). Readers never get
-    access to the Users page.
-  * Keeps every machine — including offline ones — in the database for as
-    long as the service instance lives. A built-in keep-alive pings the
-    public URL every 10 minutes so a Render free instance never spins
-    down (which would wipe the ephemeral disk after 15 idle minutes).
+Roles:
+  * Receives heartbeats from the PCs (POST /api/heartbeat) and stores them in SQLite (file on disk).
+  * Hands pending commands to the clients (e.g. a system info collect requested from the panel).
+  * Serves the web panel protected by username + password.
+  * Lets admins create / manage accounts from the Users page, with per-viewer
+    permissions (category access, delete machines, process actions).
 
-Persistence notes (Render free tier, no external tools):
-  * All data lives in one SQLite file under data/ (override with the
-    SENTINEL_DATA_DIR environment variable). It survives process crashes
-    and gunicorn restarts; the keep-alive prevents the spin-down wipe.
-  * Accounts listed in the SENTINEL_USERS environment variable are
-    re-created automatically at every boot, so the essential accounts
-    survive even a full redeploy:  name:password:role[:perms]
-    e.g.  SENTINEL_USERS=admin:S3cret!:admin,marie:pw12345:viewer:sysinfo,reseau,proc,delete
+Render free tier wipes the disk on every restart, so the panel keeps a
+snapshot in the browser (localStorage) and offers POST /api/restore to
+re-seed users + machines right after a restart — no external service needed.
 
-Production start (Render):
+Start in production (Render):
     gunicorn server:app --workers 1 --threads 8 --timeout 90 --bind 0.0.0.0:$PORT
 
-Local start (test):
+Start locally (test):
     ADMIN_PASSWORD=test1234 SECRET_KEY=dev python server.py
 """
 
@@ -42,7 +28,6 @@ import secrets
 import sqlite3
 import threading
 import time
-import urllib.request
 from datetime import timedelta
 from functools import wraps
 
@@ -56,10 +41,9 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ------------------------------------------------------------------ config
-DATA_DIR = os.environ.get("SENTINEL_DATA_DIR") or os.path.join(APP_DIR, "data")
-DB_PATH = os.environ.get("SENTINEL_DB_PATH") or os.path.join(DATA_DIR, "sentinel.db")
+DB_PATH = os.environ.get("SENTINEL_DB_PATH") or os.path.join(APP_DIR, "sentinel.db")
 ONLINE_THRESHOLD = int(os.environ.get("SENTINEL_ONLINE_THRESHOLD", "30"))   # s without signal => offline
-HEARTBEAT_HINT = int(os.environ.get("SENTINEL_HEARTBEAT_HINT", "10"))       # advised client interval
+HEARTBEAT_HINT = int(os.environ.get("SENTINEL_HEARTBEAT_HINT", "10"))       # suggested client interval
 
 app = Flask(__name__)
 app.config.update(
@@ -68,14 +52,14 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER") or os.environ.get("SENTINEL_SECURE_COOKIES") == "1"),
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    # Tiny heartbeat, but a full process list can exceed 100 KB.
-    MAX_CONTENT_LENGTH=1024 * 1024,
+    # Tiny heartbeat, but the process list of a PC can exceed 16 KB.
+    MAX_CONTENT_LENGTH=512 * 1024,
 )
 
 
 # ------------------------------------------------------------------ database
+# Simple local SQLite file (wiped on every restart on Render free tier).
 def _connect():
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -144,38 +128,17 @@ SCHEMA = (
     """,
 )
 
-# Commands the panel can ask a client to run (categories of the PC sheet).
+# Categories the panel can request from the client (PC detail menu).
 COMMANDS = {
     "sysinfo": "System",
     "reseau": "Network",
     "processus": "Processes",
     "proc_action": "Process action",
 }
+VIEW_CATEGORIES = ("sysinfo", "reseau", "processus")
 PROCESS_ACTIONS = ("pause", "resume", "stop")
 COMMAND_TTL = 3600          # commands older than one hour are purged
 COMMAND_TIMEOUT = 600       # 10 min without an answer from the PC => failure
-
-# Fine-grained permissions a viewer account can be granted.
-PERM_KEYS = (
-    "view_sysinfo",     # see the System category
-    "view_reseau",      # see the Network category
-    "view_processus",   # see the Processes category
-    "proc_action",      # pause / resume / kill processes
-    "delete_machine",   # delete machines from the list
-)
-PERM_ALIASES = {
-    "view_sysinfo": "view_sysinfo", "sysinfo": "view_sysinfo", "system": "view_sysinfo",
-    "view_reseau": "view_reseau", "reseau": "view_reseau", "network": "view_reseau",
-    "view_processus": "view_processus", "processus": "view_processus", "processes": "view_processus",
-    "proc_action": "proc_action", "proc": "proc_action",
-    "delete_machine": "delete_machine", "delete": "delete_machine",
-}
-CMD_PERM = {
-    "sysinfo": "view_sysinfo",
-    "reseau": "view_reseau",
-    "processus": "view_processus",
-    "proc_action": "proc_action",
-}
 
 
 def ensure_db():
@@ -187,27 +150,46 @@ def ensure_db():
         _migrate_commands(db)
         db.commit()
         _bootstrap_admin(db)
-        _bootstrap_env_users(db)
     finally:
         db.close()
 
 
 def _migrate_users(db):
-    """Adds the perms column to older local databases."""
+    """Adds the perms column to older local databases (Render starts fresh)."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()]
     if "perms" not in cols:
         db.execute("ALTER TABLE users ADD COLUMN perms TEXT NOT NULL DEFAULT '{}'")
+    for row in db.execute("SELECT username, perms FROM users").fetchall():
+        if not (row["perms"] or "").strip():
+            db.execute("UPDATE users SET perms = '{}' WHERE username = ?", (row["username"],))
 
 
 def _migrate_commands(db):
-    """Adds the params column to older local databases."""
+    """Adds the params column to older local databases (Render starts fresh)."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(commands)").fetchall()]
     if "params" not in cols:
         db.execute("ALTER TABLE commands ADD COLUMN params TEXT NOT NULL DEFAULT ''")
 
 
+def _prune_commands(db):
+    """Deletes commands that became too old (tiny database, nothing to keep)."""
+    db.execute("DELETE FROM commands WHERE requested_at < ?", (time.time() - COMMAND_TTL,))
+
+
+def _expire_stale(db, row):
+    """Marks as failed a pending command without an answer from the PC for too long."""
+    if row is not None and row["status"] == "pending" and time.time() - row["requested_at"] > COMMAND_TIMEOUT:
+        db.execute(
+            "UPDATE commands SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
+            ("No answer from the PC (timeout).", time.time(), row["id"]),
+        )
+        db.commit()
+        row = db.execute("SELECT * FROM commands WHERE id = ?", (row["id"],)).fetchone()
+    return row
+
+
 def _bootstrap_admin(db):
-    """Creates the admin account on first start if no account exists yet."""
+    """Creates the admin account on first start if no account exists."""
     if db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] > 0:
         return
     username = (os.environ.get("ADMIN_USERNAME") or "admin").strip() or "admin"
@@ -222,80 +204,71 @@ def _bootstrap_admin(db):
     )
     db.commit()
     print("=" * 60)
-    print("  Admin account created: %s" % username)
+    print("  Administrator account created: %s" % username)
     if generated:
-        print("  Initial password     : %s" % password)
+        print("  Initial password: %s" % password)
         print("  Write it down now, it will not be shown again.")
     else:
         print("  Password: set through the ADMIN_PASSWORD variable.")
     print("=" * 60, flush=True)
 
 
-def _parse_env_users():
-    """Parses SENTINEL_USERS (name:password:role[:perm perm ...];...)."""
-    raw = os.environ.get("SENTINEL_USERS") or ""
-    out = []
-    for chunk in raw.split(";"):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        parts = chunk.split(":")
-        if len(parts) < 3:
-            continue
-        username = _clean(parts[0], 32)
-        password = parts[1]
-        role = parts[2].strip().lower()
-        perms = set()
-        for token in (parts[3] if len(parts) > 3 else "").replace(",", " ").split():
-            key = PERM_ALIASES.get(token.strip().lower())
-            if key:
-                perms.add(key)
-        if _valid_username(username) and 6 <= len(password) <= 128 and role in ("admin", "viewer"):
-            out.append((username, password, role, perms))
-    return out
+# ------------------------------------------------------------------ permissions
+def _parse_perms(raw):
+    """Reads a user's perms JSON and returns a normalized dict."""
+    perms = {"cats": [], "delete_machine": False, "proc_actions": False}
+    if not raw:
+        return perms
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return perms
+    if not isinstance(data, dict):
+        return perms
+    cats = data.get("cats")
+    if isinstance(cats, list):
+        perms["cats"] = [c for c in cats if c in VIEW_CATEGORIES]
+    perms["delete_machine"] = bool(data.get("delete_machine"))
+    perms["proc_actions"] = bool(data.get("proc_actions"))
+    return perms
 
 
-def _bootstrap_env_users(db):
-    """Upserts the accounts declared in SENTINEL_USERS at every boot, so the
-    essential accounts survive even a full Render redeploy."""
-    for username, password, role, perms in _parse_env_users():
-        row = db.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone()
-        values = (
-            generate_password_hash(password),
-            role,
-            json.dumps({k: True for k in sorted(perms)}),
-        )
-        if row:
-            db.execute(
-                "UPDATE users SET password_hash = ?, role = ?, perms = ? WHERE username = ?",
-                values + (username,),
-            )
-        else:
-            db.execute(
-                "INSERT INTO users(username, password_hash, role, perms, created_at) VALUES(?, ?, ?, ?, ?)",
-                (username, values[0], values[1], values[2], time.time()),
-            )
-        db.commit()
+def _user_perms(user):
+    """Parses a user row from current_user() into a normalized perms dict."""
+    if user is None:
+        return _parse_perms("")
+    try:
+        return _parse_perms(user["perms"])
+    except (KeyError, IndexError):
+        return _parse_perms("")
 
 
-def _prune_commands(db):
-    """Deletes commands that are too old (tiny database, nothing worth keeping)."""
-    db.execute("DELETE FROM commands WHERE requested_at < ?", (time.time() - COMMAND_TTL,))
+def can_view_cat(user, cat):
+    """Admins see everything; viewers only the categories granted to them."""
+    if user is None:
+        return False
+    if user["role"] == "admin":
+        return True
+    return cat in _user_perms(user)["cats"]
 
 
-def _expire_stale(db, row):
-    """Marks a pending command as failed when the PC never answered."""
-    if row is not None and row["status"] == "pending" and time.time() - row["requested_at"] > COMMAND_TIMEOUT:
-        db.execute(
-            "UPDATE commands SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
-            ("No response from the PC (timed out).", time.time(), row["id"]),
-        )
-        db.commit()
-        row = db.execute("SELECT * FROM commands WHERE id = ?", (row["id"],)).fetchone()
-    return row
+def can_delete_machine(user):
+    if user is None:
+        return False
+    if user["role"] == "admin":
+        return True
+    return _user_perms(user)["delete_machine"]
 
 
-# ------------------------------------------------------------------ utilities
+def can_proc_actions(user):
+    if user is None:
+        return False
+    if user["role"] == "admin":
+        return True
+    return _user_perms(user)["proc_actions"]
+
+
+# ------------------------------------------------------------------ helpers
 def _client_ip():
     fwd = request.headers.get("X-Forwarded-For", "")
     if fwd:
@@ -311,8 +284,8 @@ def _clean(value, limit):
 
 
 def _limit_result(value, depth=0):
-    """Cleans a result while PRESERVING its JSON structure (process lists,
-    network adapters...). Strings stay truncated, lists/dicts stay bounded."""
+    """Cleans a result while PRESERVING the JSON structure (process lists…).
+    Strings stay truncated, lists/dicts are bounded in size."""
     if isinstance(value, str):
         return value[:3000]
     if value is None or isinstance(value, bool) or isinstance(value, int):
@@ -322,11 +295,11 @@ def _limit_result(value, depth=0):
     if depth >= 6:
         return _clean(value, 300)
     if isinstance(value, list):
-        return [_limit_result(item, depth + 1) for item in value[:1200]]
+        return [_limit_result(item, depth + 1) for item in value[:400]]
     if isinstance(value, dict):
         clean = {}
-        for key, item in list(value.items())[:80]:
-            clean[str(key)[:80]] = _limit_result(item, depth + 1)
+        for key, item in list(value.items())[:60]:
+            clean[str(key)[:60]] = _limit_result(item, depth + 1)
         return clean
     return _clean(value, 300)
 
@@ -335,13 +308,11 @@ def _valid_username(name):
     return bool(re.fullmatch(r"[A-Za-z0-9_.\-]{3,32}", name or ""))
 
 
-def _csrf_ok():
-    token = request.headers.get("X-CSRF-Token", "") or request.form.get("csrf", "")
-    good = session.get("csrf") or ""
-    return bool(token and good and secrets.compare_digest(token, good))
+def _valid_machine_id(mid):
+    return bool(re.fullmatch(r"[0-9a-f\-]{8,64}", mid or ""))
 
 
-# ------------------------------------------------------------------ anti brute-force (login)
+# ------------------------------------------------------------------ login anti brute-force
 _login_lock = threading.Lock()
 _login_attempts = {}
 MAX_TRIES = 6
@@ -370,33 +341,15 @@ def _login_success(ip):
         _login_attempts.pop(ip, None)
 
 
-# ------------------------------------------------------------------ auth & roles
+# ------------------------------------------------------------------ auth
 def current_user():
     uid = session.get("user")
     if not uid:
         return None
-    return get_db().execute(
+    row = get_db().execute(
         "SELECT username, role, perms FROM users WHERE username = ?", (uid,)
     ).fetchone()
-
-
-def effective_perms(user):
-    """Set of permission keys for a user row. Admins implicitly have all."""
-    if user is None:
-        return set()
-    if user["role"] == "admin":
-        return set(PERM_KEYS)
-    try:
-        data = json.loads(user["perms"] or "{}")
-    except ValueError:
-        data = {}
-    return {k for k in PERM_KEYS if isinstance(data, dict) and data.get(k)}
-
-
-def user_can(user, perm):
-    if user is None or perm not in PERM_KEYS:
-        return False
-    return perm in effective_perms(user)
+    return row
 
 
 def login_required(view):
@@ -404,7 +357,7 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if current_user() is None:
             if request.path.startswith("/api/"):
-                return jsonify(error="authentication required"), 401
+                return jsonify(ok=False, error="authentication required"), 401
             return redirect(url_for("login", next=request.path))
         return view(*args, **kwargs)
     return wrapped
@@ -418,26 +371,36 @@ def admin_required(view):
             return redirect(url_for("login", next=request.path))
         if user["role"] != "admin":
             if request.path.startswith("/api/"):
-                return jsonify(error="insufficient permissions"), 403
+                return jsonify(ok=False, error="insufficient permissions"), 403
             abort(403)
         return view(*args, **kwargs)
     return wrapped
 
 
 def _check_csrf():
-    if not _csrf_ok():
-        abort(400, description="Invalid CSRF token — please reload the page.")
+    token = request.form.get("csrf", "")
+    good = session.get("csrf") or ""
+    if not token or not good or not secrets.compare_digest(token, good):
+        abort(400, description="Invalid CSRF token — reload the page.")
+
+
+def _csrf_ok():
+    token = request.headers.get("X-CSRF-Token", "") or request.form.get("csrf", "")
+    good = session.get("csrf") or ""
+    return bool(token and good and secrets.compare_digest(token, good))
 
 
 def _ctx(**extra):
     user = current_user()
-    perms = effective_perms(user)
+    perms = _parse_perms(user["perms"]) if user is not None and user["role"] != "admin" else {
+        "cats": list(VIEW_CATEGORIES), "delete_machine": True, "proc_actions": True,
+    }
     ctx = {
         "username": user["username"] if user else "",
         "role": user["role"] if user else "",
+        "perms": perms,
         "heartbeat_hint": HEARTBEAT_HINT,
         "threshold": ONLINE_THRESHOLD,
-        "perms_json": json.dumps({k: True for k in sorted(perms)}),
     }
     ctx.update(extra)
     return ctx
@@ -448,7 +411,7 @@ def _ctx(**extra):
 def api_heartbeat():
     data = request.get_json(silent=True) or {}
     mid = str(data.get("machine_id") or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+    if not _valid_machine_id(mid):
         return jsonify(ok=False, error="invalid machine_id"), 400
 
     try:
@@ -506,28 +469,28 @@ def api_heartbeat():
 @app.route("/api/machines/<machine_id>/command", methods=["POST"])
 @login_required
 def api_machine_command_create(machine_id):
-    """The panel asks a PC to run a command (collection or process action)."""
+    """The panel asks the PC to run a command (collect or action)."""
+    user = current_user()
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
 
     mid = (machine_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
-        return jsonify(ok=False, error="invalid identifier"), 400
+    if not _valid_machine_id(mid):
+        return jsonify(ok=False, error="invalid id"), 400
     data = request.get_json(silent=True) or {}
     command = str(data.get("command") or "").strip().lower()
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
 
-    user = current_user()
-    if not user_can(user, CMD_PERM[command]):
-        return jsonify(ok=False, error="you are not allowed to use this category"), 403
-
-    # proc_action carries its own parameters (PID + action).
+    # proc_action carries its own params (PID + action); admins or viewers
+    # with the "process actions" permission.
     params_json = ""
     if command == "proc_action":
+        if not can_proc_actions(user):
+            return jsonify(ok=False, error="this action is not allowed for your account"), 403
         params = data.get("params")
         if not isinstance(params, dict):
-            return jsonify(ok=False, error="missing parameters"), 400
+            return jsonify(ok=False, error="missing params"), 400
         try:
             pid = int(params.get("pid"))
         except (TypeError, ValueError):
@@ -541,8 +504,11 @@ def api_machine_command_create(machine_id):
             {"pid": pid, "action": action, "name": _clean(params.get("name"), 120)},
             ensure_ascii=False,
         )
-    elif data.get("params"):
-        return jsonify(ok=False, error="this command takes no parameters"), 400
+    else:
+        if not can_view_cat(user, command):
+            return jsonify(ok=False, error="this section is locked for your account"), 403
+        if data.get("params"):
+            return jsonify(ok=False, error="this command takes no params"), 400
 
     db = get_db()
     if not db.execute("SELECT 1 FROM machines WHERE machine_id = ?", (mid,)).fetchone():
@@ -560,17 +526,16 @@ def api_machine_command_create(machine_id):
 @app.route("/api/machines/<machine_id>/command", methods=["GET"])
 @login_required
 def api_machine_command_latest(machine_id):
-    """The panel follows the latest command of the requested category."""
+    """The panel follows the progress of the latest command of the requested type."""
+    user = current_user()
     mid = (machine_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
-        return jsonify(ok=False, error="invalid identifier"), 400
+    if not _valid_machine_id(mid):
+        return jsonify(ok=False, error="invalid id"), 400
     command = (request.args.get("command") or "sysinfo").strip().lower()
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
-
-    user = current_user()
-    if command != "proc_action" and not user_can(user, CMD_PERM[command]):
-        return jsonify(ok=False, error="you are not allowed to view this category"), 403
+    if command != "proc_action" and not can_view_cat(user, command):
+        return jsonify(ok=False, error="this section is locked for your account"), 403
 
     db = get_db()
     row = db.execute(
@@ -604,10 +569,11 @@ def api_machine_command_latest(machine_id):
 @app.route("/api/machines/<machine_id>/commands/<int:command_id>", methods=["GET"])
 @login_required
 def api_machine_command_one(machine_id, command_id):
-    """The panel follows one precise command (e.g. a process action)."""
+    """The panel follows one specific command (e.g. a process action)."""
+    user = current_user()
     mid = (machine_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
-        return jsonify(ok=False, error="invalid identifier"), 400
+    if not _valid_machine_id(mid):
+        return jsonify(ok=False, error="invalid id"), 400
     db = get_db()
     row = db.execute(
         "SELECT * FROM commands WHERE id = ? AND machine_id = ?", (command_id, mid)
@@ -615,6 +581,11 @@ def api_machine_command_one(machine_id, command_id):
     row = _expire_stale(db, row)
     if row is None:
         return jsonify(ok=False, error="command not found"), 404
+    if row["command"] == "proc_action":
+        if not can_proc_actions(user):
+            return jsonify(ok=False, error="this action is not allowed for your account"), 403
+    elif not can_view_cat(user, row["command"]):
+        return jsonify(ok=False, error="this section is locked for your account"), 403
     result = {}
     if row["status"] == "done" and row["result"]:
         try:
@@ -638,12 +609,12 @@ def api_machine_command_one(machine_id, command_id):
 @app.route("/api/machines/<machine_id>/command", methods=["DELETE"])
 @admin_required
 def api_machine_command_forget(machine_id):
-    """"Forget" button: clears the latest results of one category."""
+    """The "Forget" button: clears the latest results of one category."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     mid = (machine_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
-        return jsonify(ok=False, error="invalid identifier"), 400
+    if not _valid_machine_id(mid):
+        return jsonify(ok=False, error="invalid id"), 400
     command = (request.args.get("command") or "").strip().lower()
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
@@ -655,10 +626,10 @@ def api_machine_command_forget(machine_id):
 
 @app.route("/api/command-result", methods=["POST"])
 def api_command_result():
-    """The client posts the result of a command (same open model as the heartbeat)."""
+    """The client returns the result of a command (same open model as the heartbeat)."""
     data = request.get_json(silent=True) or {}
     mid = str(data.get("machine_id") or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
+    if not _valid_machine_id(mid):
         return jsonify(ok=False, error="invalid machine_id"), 400
     try:
         cid = int(data.get("command_id"))
@@ -677,7 +648,7 @@ def api_command_result():
         if not isinstance(result, dict):
             return jsonify(ok=False, error="invalid result"), 400
         clean = _limit_result(result)
-        if len(json.dumps(clean, ensure_ascii=False)) > 400_000:
+        if len(json.dumps(clean, ensure_ascii=False)) > 120_000:
             return jsonify(ok=False, error="result too large"), 400
         db.execute(
             "UPDATE commands SET status = 'done', result = ?, finished_at = ? WHERE id = ?",
@@ -724,7 +695,7 @@ def login():
             return redirect(nxt)
 
         _login_fail(ip)
-        flash("Wrong username or password.", "error")
+        flash("Invalid username or password.", "error")
         return render_template("login.html", **_ctx())
 
     return render_template("login.html", **_ctx())
@@ -767,15 +738,14 @@ def api_machines():
 @app.route("/api/machines/<machine_id>", methods=["DELETE"])
 @login_required
 def api_machine_delete(machine_id):
-    """Admins, and readers granted the delete_machine permission."""
+    user = current_user()
+    if not can_delete_machine(user):
+        return jsonify(ok=False, error="you are not allowed to delete machines"), 403
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
-    user = current_user()
-    if not user_can(user, "delete_machine"):
-        return jsonify(ok=False, error="you are not allowed to delete machines"), 403
     mid = (machine_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f\-]{8,64}", mid):
-        return jsonify(ok=False, error="invalid identifier"), 400
+    if not _valid_machine_id(mid):
+        return jsonify(ok=False, error="invalid id"), 400
     db = get_db()
     cur = db.execute("DELETE FROM machines WHERE machine_id = ?", (mid,))
     db.execute("DELETE FROM commands WHERE machine_id = ?", (mid,))
@@ -785,8 +755,132 @@ def api_machine_delete(machine_id):
     return jsonify(ok=True)
 
 
+# ------------------------------------------------------------------ state / persistence (no external service)
+@app.route("/api/state")
+@login_required
+def api_state():
+    db = get_db()
+    return jsonify(
+        ok=True,
+        users_count=db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"],
+        machines_count=db.execute("SELECT COUNT(*) AS n FROM machines").fetchone()["n"],
+        now=time.time(),
+    )
+
+
+@app.route("/api/users")
+@admin_required
+def api_users():
+    """Full account list (including password hashes) so the admin's browser
+    can keep a snapshot and restore it after a Render restart."""
+    rows = get_db().execute(
+        "SELECT username, password_hash, role, perms, created_at FROM users ORDER BY created_at ASC"
+    ).fetchall()
+    return jsonify(ok=True, users=[dict(r) for r in rows])
+
+
+def _restore_users(db, users):
+    """Re-seeds accounts from a snapshot. When the database only contains the
+    bootstrapped admin, the snapshot admin (same username) refreshes its hash
+    so the administrator's custom password survives restarts."""
+    existing = db.execute("SELECT username, role FROM users").fetchall()
+    fresh = len(existing) <= 1 and (not existing or existing[0]["role"] == "admin")
+    fresh_admin_username = existing[0]["username"] if fresh and existing else None
+    added = 0
+    for u in users:
+        if not isinstance(u, dict):
+            continue
+        username = _clean(u.get("username"), 32)
+        phash = str(u.get("password_hash") or "")
+        role = str(u.get("role") or "viewer")
+        if not _valid_username(username) or not phash.startswith(("pbkdf2:", "scrypt:")):
+            continue
+        if role not in ("admin", "viewer"):
+            role = "viewer"
+        perms_raw = u.get("perms") or "{}"
+        if not isinstance(perms_raw, str):
+            perms_raw = json.dumps(perms_raw)
+        perms_raw = _parse_perms(perms_raw)
+        try:
+            created = float(u.get("created_at") or time.time())
+        except (TypeError, ValueError):
+            created = time.time()
+        if fresh and username == fresh_admin_username:
+            db.execute(
+                "UPDATE users SET password_hash = ?, role = ?, perms = ? WHERE username = ?",
+                (phash, role, json.dumps(perms_raw), username),
+            )
+        else:
+            db.execute(
+                "INSERT OR IGNORE INTO users(username, password_hash, role, perms, created_at) VALUES(?, ?, ?, ?, ?)",
+                (username, phash, role, json.dumps(perms_raw), created),
+            )
+        added += 1
+    return added
+
+
+def _restore_machines(db, machines):
+    added = 0
+    for m in machines:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("machine_id") or "").strip().lower()
+        if not _valid_machine_id(mid):
+            continue
+        try:
+            first = float(m.get("first_seen") or 0)
+            last = float(m.get("last_seen") or 0)
+            started = float(m.get("client_started_at") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (0 < last <= time.time() + 60):
+            continue
+        if not (0 < first <= last + 1):
+            first = last
+        db.execute(
+            """
+            INSERT OR IGNORE INTO machines(machine_id, name, os_user, os_info, ip,
+                                           first_seen, last_seen, client_started_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                mid,
+                _clean(m.get("name"), 120) or "Unknown-PC",
+                _clean(m.get("os_user"), 80),
+                _clean(m.get("os_info"), 120),
+                _clean(m.get("ip"), 60),
+                first,
+                last,
+                started,
+            ),
+        )
+        added += 1
+    return added
+
+
+@app.route("/api/restore", methods=["POST"])
+@admin_required
+def api_restore():
+    """Restores a snapshot sent by the admin's browser after a server restart.
+    Only applied while the database is fresh: no account yet, or only the
+    bootstrapped admin re-created from the ADMIN_PASSWORD environment var."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    db = get_db()
+    existing = db.execute("SELECT username, role FROM users").fetchall()
+    if len(existing) > 1 or (len(existing) == 1 and existing[0]["role"] != "admin"):
+        return jsonify(ok=False, error="accounts already exist — restore skipped"), 409
+    data = request.get_json(silent=True) or {}
+    users = data.get("users") if isinstance(data.get("users"), list) else []
+    machines = data.get("machines") if isinstance(data.get("machines"), list) else []
+    n_users = _restore_users(db, users[:100])
+    n_machines = _restore_machines(db, machines[:500])
+    db.commit()
+    return jsonify(ok=True, users=n_users, machines=n_machines)
+
+
 # ------------------------------------------------------------------ account management (admin)
-@app.route("/utilisateurs", methods=["GET"])
+@app.route("/users", methods=["GET"])
 @admin_required
 def users_page():
     rows = get_db().execute(
@@ -794,17 +888,9 @@ def users_page():
     ).fetchall()
     users = []
     for r in rows:
-        try:
-            perms = json.loads(r["perms"] or "{}")
-        except ValueError:
-            perms = {}
-        granted = {k: True for k in PERM_KEYS if isinstance(perms, dict) and perms.get(k)}
-        users.append({
-            "username": r["username"],
-            "role": r["role"],
-            "created_at": r["created_at"],
-            "perms_json": json.dumps(granted),
-        })
+        item = dict(r)
+        item["perms"] = _parse_perms(item["perms"])
+        users.append(item)
     return render_template(
         "users.html",
         active="users",
@@ -814,7 +900,7 @@ def users_page():
     )
 
 
-@app.route("/utilisateurs/creer", methods=["POST"])
+@app.route("/users/create", methods=["POST"])
 @admin_required
 def users_create():
     _check_csrf()
@@ -836,7 +922,7 @@ def users_create():
                 (username, generate_password_hash(password), role, time.time()),
             )
             db.commit()
-            flash("Account \"%s\" created (%s)." % (username, "administrator" if role == "admin" else "reader"), "ok")
+            flash("Account \"%s\" created (%s)." % (username, "admin" if role == "admin" else "viewer"), "ok")
         except Exception as exc:  # noqa: BLE001
             if not _is_duplicate(exc):
                 raise
@@ -845,7 +931,7 @@ def users_create():
     return redirect(url_for("users_page"))
 
 
-@app.route("/utilisateurs/motdepasse", methods=["POST"])
+@app.route("/users/password", methods=["POST"])
 @admin_required
 def users_password():
     _check_csrf()
@@ -865,7 +951,39 @@ def users_password():
     return redirect(url_for("users_page"))
 
 
-@app.route("/utilisateurs/supprimer", methods=["POST"])
+@app.route("/users/permissions", methods=["POST"])
+@admin_required
+def users_permissions():
+    _check_csrf()
+    username = _clean(request.form.get("username"), 32)
+    db = get_db()
+    target = db.execute("SELECT username, role FROM users WHERE username = ?", (username,)).fetchone()
+    if not target:
+        flash("Account not found.", "error")
+        return redirect(url_for("users_page"))
+    if target["role"] != "viewer":
+        flash("Administrators always have full access.", "error")
+        return redirect(url_for("users_page"))
+    cats = [c for c in request.form.getlist("cats") if c in VIEW_CATEGORIES]
+    perms = {
+        "cats": cats,
+        "delete_machine": request.form.get("delete_machine") == "1",
+        "proc_actions": request.form.get("proc_actions") == "1",
+    }
+    db.execute("UPDATE users SET perms = ? WHERE username = ?", (json.dumps(perms), username))
+    db.commit()
+    granted = ", ".join(COMMANDS[c] for c in VIEW_CATEGORIES if c in cats) or "no category"
+    flags = []
+    if perms["delete_machine"]:
+        flags.append("can delete machines")
+    if perms["proc_actions"]:
+        flags.append("can control processes")
+    extra = (" · " + ", ".join(flags)) if flags else ""
+    flash("Permissions of \"%s\" updated: %s%s." % (username, granted, extra), "ok")
+    return redirect(url_for("users_page"))
+
+
+@app.route("/users/delete", methods=["POST"])
 @admin_required
 def users_delete():
     _check_csrf()
@@ -892,31 +1010,6 @@ def users_delete():
     return redirect(url_for("users_page"))
 
 
-@app.route("/api/users/<username>/permissions", methods=["POST"])
-@admin_required
-def api_user_permissions(username):
-    """Updates the fine-grained permissions of a reader account."""
-    if not _csrf_ok():
-        return jsonify(ok=False, error="invalid CSRF token"), 400
-    username = _clean(username, 32)
-    db = get_db()
-    target = db.execute("SELECT username, role FROM users WHERE username = ?", (username,)).fetchone()
-    if not target:
-        return jsonify(ok=False, error="account not found"), 404
-    if target["role"] == "admin":
-        return jsonify(ok=False, error="administrators always have full access"), 400
-
-    data = request.get_json(silent=True) or {}
-    perms_in = data.get("perms")
-    if not isinstance(perms_in, dict):
-        return jsonify(ok=False, error="invalid permissions"), 400
-    granted = {k: True for k in PERM_KEYS if perms_in.get(k)}
-    db.execute("UPDATE users SET perms = ? WHERE username = ?",
-               (json.dumps(granted), username))
-    db.commit()
-    return jsonify(ok=True, perms=granted)
-
-
 # ------------------------------------------------------------------ clean errors
 @app.errorhandler(403)
 def forbidden(_e):
@@ -928,34 +1021,15 @@ def not_found(_e):
     return render_template("error.html", code=404, message="Page not found.", **_ctx()), 404
 
 
-# ------------------------------------------------------------------ Render keep-alive
-# A free Render instance spins down after 15 idle minutes and wipes its
-# ephemeral disk. The client heartbeats usually keep the service busy, but
-# when every PC is offline this thread keeps the instance awake by pinging
-# its own public URL every 10 minutes. Disable with SENTINEL_KEEP_ALIVE=0.
-def _start_keepalive():
-    if os.environ.get("SENTINEL_KEEP_ALIVE") == "0":
-        return
-    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
-    if not base:
-        return
-
-    def loop():
-        url = base.rstrip("/") + "/login"
-        while True:
-            try:
-                req = urllib.request.Request(url, method="GET")
-                urllib.request.urlopen(req, timeout=15).read(1)
-            except Exception:
-                pass
-            time.sleep(600)
-
-    threading.Thread(target=loop, daemon=True, name="sentinel-keepalive").start()
+@app.errorhandler(400)
+def bad_request(e):
+    msg = getattr(e, "description", "") or "Bad request."
+    if request.path.startswith("/api/"):
+        return jsonify(ok=False, error=msg), 400
+    return render_template("error.html", code=400, message=msg, **_ctx()), 400
 
 
 # ------------------------------------------------------------------ startup
 ensure_db()
-_start_keepalive()
-
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)

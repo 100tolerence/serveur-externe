@@ -12,15 +12,15 @@
     <nav class="nav" aria-label="Main navigation">
       <a href="/" class="nav-item {% if active == 'machines' %}active{% endif %}">{{ ic('monitor') }}<span>Machines</span></a>
       {% if role == 'admin' %}
-      <a href="/utilisateurs" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
+      <a href="/users" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
       {% endif %}
     </nav>
     <div class="side-foot">
       <div class="who">
         <span class="who-name">{{ username }}</span>
-        <span class="who-role">{{ 'Administrator' if role == 'admin' else 'Reader' }}</span>
+        <span class="who-role">{{ 'Administrator' if role == 'admin' else 'Viewer' }}</span>
       </div>
-      <a class="icon-btn" href="/logout" title="Sign out" aria-label="Sign out">{{ ic('logout') }}</a>
+      <a class="icon-btn" href="/logout" title="Log out" aria-label="Log out">{{ ic('logout') }}</a>
     </div>
   </aside>
 
@@ -39,6 +39,7 @@
   </div>
 </div>
 
+<script src="{{ url_for('static', filename='common.js') }}"></script>
 <script>
   (function () {
     var el = document.getElementById('clock');
