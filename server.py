@@ -52,11 +52,13 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER") or os.environ.get("SENTINEL_SECURE_COOKIES") == "1"),
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+    # Tiny heartbeat, but the process list of a PC can exceed 16 KB.
     MAX_CONTENT_LENGTH=512 * 1024,
 )
 
 
 # ------------------------------------------------------------------ database
+# Simple local SQLite file (wiped on every restart on Render free tier).
 def _connect():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -131,15 +133,12 @@ COMMANDS = {
     "sysinfo": "System",
     "reseau": "Network",
     "processus": "Processes",
-    "discord": "Discord",
-    "steam": "Steam",
-    "minecraft": "Minecraft",
     "proc_action": "Process action",
 }
-VIEW_CATEGORIES = ("sysinfo", "reseau", "processus", "discord", "steam", "minecraft")
+VIEW_CATEGORIES = ("sysinfo", "reseau", "processus")
 PROCESS_ACTIONS = ("pause", "resume", "stop")
-COMMAND_TTL = 3600
-COMMAND_TIMEOUT = 600
+COMMAND_TTL = 3600          # commands older than one hour are purged
+COMMAND_TIMEOUT = 600       # 10 min without an answer from the PC => failure
 
 
 def ensure_db():
@@ -156,6 +155,7 @@ def ensure_db():
 
 
 def _migrate_users(db):
+    """Adds the perms column to older local databases (Render starts fresh)."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(users)").fetchall()]
     if "perms" not in cols:
         db.execute("ALTER TABLE users ADD COLUMN perms TEXT NOT NULL DEFAULT '{}'")
@@ -165,16 +165,19 @@ def _migrate_users(db):
 
 
 def _migrate_commands(db):
+    """Adds the params column to older local databases (Render starts fresh)."""
     cols = [r["name"] for r in db.execute("PRAGMA table_info(commands)").fetchall()]
     if "params" not in cols:
         db.execute("ALTER TABLE commands ADD COLUMN params TEXT NOT NULL DEFAULT ''")
 
 
 def _prune_commands(db):
+    """Deletes commands that became too old (tiny database, nothing to keep)."""
     db.execute("DELETE FROM commands WHERE requested_at < ?", (time.time() - COMMAND_TTL,))
 
 
 def _expire_stale(db, row):
+    """Marks as failed a pending command without an answer from the PC for too long."""
     if row is not None and row["status"] == "pending" and time.time() - row["requested_at"] > COMMAND_TIMEOUT:
         db.execute(
             "UPDATE commands SET status = 'error', error = ?, finished_at = ? WHERE id = ?",
@@ -186,6 +189,7 @@ def _expire_stale(db, row):
 
 
 def _bootstrap_admin(db):
+    """Creates the admin account on first start if no account exists."""
     if db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] > 0:
         return
     username = (os.environ.get("ADMIN_USERNAME") or "admin").strip() or "admin"
@@ -211,6 +215,7 @@ def _bootstrap_admin(db):
 
 # ------------------------------------------------------------------ permissions
 def _parse_perms(raw):
+    """Reads a user's perms JSON and returns a normalized dict."""
     perms = {"cats": [], "delete_machine": False, "proc_actions": False}
     if not raw:
         return perms
@@ -229,6 +234,7 @@ def _parse_perms(raw):
 
 
 def _user_perms(user):
+    """Parses a user row from current_user() into a normalized perms dict."""
     if user is None:
         return _parse_perms("")
     try:
@@ -238,6 +244,7 @@ def _user_perms(user):
 
 
 def can_view_cat(user, cat):
+    """Admins see everything; viewers only the categories granted to them."""
     if user is None:
         return False
     if user["role"] == "admin":
@@ -277,6 +284,8 @@ def _clean(value, limit):
 
 
 def _limit_result(value, depth=0):
+    """Cleans a result while PRESERVING the JSON structure (process lists…).
+    Strings stay truncated, lists/dicts are bounded in size."""
     if isinstance(value, str):
         return value[:3000]
     if value is None or isinstance(value, bool) or isinstance(value, int):
@@ -440,6 +449,7 @@ def api_heartbeat():
     )
     db.commit()
 
+    # Pending commands for this PC (requested from the panel).
     pending = db.execute(
         "SELECT id, command, params FROM commands WHERE machine_id = ? AND status = 'pending' ORDER BY id ASC LIMIT 5",
         (mid,),
@@ -459,6 +469,7 @@ def api_heartbeat():
 @app.route("/api/machines/<machine_id>/command", methods=["POST"])
 @login_required
 def api_machine_command_create(machine_id):
+    """The panel asks the PC to run a command (collect or action)."""
     user = current_user()
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
@@ -471,6 +482,8 @@ def api_machine_command_create(machine_id):
     if command not in COMMANDS:
         return jsonify(ok=False, error="unknown command"), 400
 
+    # proc_action carries its own params (PID + action); admins or viewers
+    # with the "process actions" permission.
     params_json = ""
     if command == "proc_action":
         if not can_proc_actions(user):
@@ -513,6 +526,7 @@ def api_machine_command_create(machine_id):
 @app.route("/api/machines/<machine_id>/command", methods=["GET"])
 @login_required
 def api_machine_command_latest(machine_id):
+    """The panel follows the progress of the latest command of the requested type."""
     user = current_user()
     mid = (machine_id or "").strip().lower()
     if not _valid_machine_id(mid):
@@ -555,6 +569,7 @@ def api_machine_command_latest(machine_id):
 @app.route("/api/machines/<machine_id>/commands/<int:command_id>", methods=["GET"])
 @login_required
 def api_machine_command_one(machine_id, command_id):
+    """The panel follows one specific command (e.g. a process action)."""
     user = current_user()
     mid = (machine_id or "").strip().lower()
     if not _valid_machine_id(mid):
@@ -594,6 +609,7 @@ def api_machine_command_one(machine_id, command_id):
 @app.route("/api/machines/<machine_id>/command", methods=["DELETE"])
 @admin_required
 def api_machine_command_forget(machine_id):
+    """The "Forget" button: clears the latest results of one category."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     mid = (machine_id or "").strip().lower()
@@ -610,6 +626,7 @@ def api_machine_command_forget(machine_id):
 
 @app.route("/api/command-result", methods=["POST"])
 def api_command_result():
+    """The client returns the result of a command (same open model as the heartbeat)."""
     data = request.get_json(silent=True) or {}
     mid = str(data.get("machine_id") or "").strip().lower()
     if not _valid_machine_id(mid):
@@ -754,6 +771,8 @@ def api_state():
 @app.route("/api/users")
 @admin_required
 def api_users():
+    """Full account list (including password hashes) so the admin's browser
+    can keep a snapshot and restore it after a Render restart."""
     rows = get_db().execute(
         "SELECT username, password_hash, role, perms, created_at FROM users ORDER BY created_at ASC"
     ).fetchall()
@@ -761,6 +780,9 @@ def api_users():
 
 
 def _restore_users(db, users):
+    """Re-seeds accounts from a snapshot. When the database only contains the
+    bootstrapped admin, the snapshot admin (same username) refreshes its hash
+    so the administrator's custom password survives restarts."""
     existing = db.execute("SELECT username, role FROM users").fetchall()
     fresh = len(existing) <= 1 and (not existing or existing[0]["role"] == "admin")
     fresh_admin_username = existing[0]["username"] if fresh and existing else None
@@ -839,6 +861,9 @@ def _restore_machines(db, machines):
 @app.route("/api/restore", methods=["POST"])
 @admin_required
 def api_restore():
+    """Restores a snapshot sent by the admin's browser after a server restart.
+    Only applied while the database is fresh: no account yet, or only the
+    bootstrapped admin re-created from the ADMIN_PASSWORD environment var."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     db = get_db()
@@ -898,7 +923,7 @@ def users_create():
             )
             db.commit()
             flash("Account \"%s\" created (%s)." % (username, "admin" if role == "admin" else "viewer"), "ok")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             if not _is_duplicate(exc):
                 raise
             db.rollback()

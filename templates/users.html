@@ -1,12 +1,169 @@
-<label class="perm-check">
-  <input type="checkbox" name="cats" value="discord">
-  <span>Discord — accounts &amp; tokens</span>
-</label>
-<label class="perm-check">
-  <input type="checkbox" name="cats" value="steam">
-  <span>Steam — accounts, refresh tokens, SSFN</span>
-</label>
-<label class="perm-check">
-  <input type="checkbox" name="cats" value="minecraft">
-  <span>Minecraft — launcher accounts &amp; tokens</span>
-</label>
+{% extends "layout.html" %}
+{% block title %}Users — Sentinel{% endblock %}
+{% block heading %}Users{% endblock %}
+
+{% block content %}
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}
+  <div class="toast {% if cat == 'error' %}toast-bad{% else %}toast-ok{% endif %}" data-toast role="status">{{ m }}</div>
+  {% endfor %}
+{% endwith %}
+
+<section class="card">
+  <div class="card-head"><h2>Create an account</h2></div>
+  <form method="post" action="/users/create" class="card-body form-grid">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="field">
+      <span class="field-label">Username</span>
+      <input type="text" name="username" placeholder="e.g. marie" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]{3,32}" autocomplete="off">
+    </label>
+    <label class="field">
+      <span class="field-label">Password</span>
+      <div class="pw">
+        <input type="password" name="password" id="pw-create" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6 characters minimum">
+        <button type="button" class="pw-toggle" data-pw-target="pw-create" aria-label="Show password">
+          <svg class="ic eye-on" aria-hidden="true"><use href="#i-eye"/></svg>
+          <svg class="ic eye-off" aria-hidden="true"><use href="#i-eye-off"/></svg>
+        </button>
+      </div>
+    </label>
+    <label class="field">
+      <span class="field-label">Role</span>
+      <select name="role">
+        <option value="viewer" selected>Viewer</option>
+        <option value="admin">Administrator</option>
+      </select>
+    </label>
+    <button type="submit" class="btn btn-primary"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>Create</button>
+  </form>
+</section>
+
+<section class="card table-card">
+  <div class="card-head"><h2>Accounts <span class="count">{{ users | length }}</span></h2></div>
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>Username</th>
+          <th>Role</th>
+          <th>Permissions</th>
+          <th>Created</th>
+          <th class="th-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+        <tr>
+          <td>
+            <span class="strong">{{ u.username }}</span>
+            {% if u.username == username %}<span class="tag">You</span>{% endif %}
+          </td>
+          <td>{{ 'Administrator' if u.role == 'admin' else 'Viewer' }}</td>
+          <td>
+            {% if u.role == 'admin' %}
+              <span class="tag tag-full">Full access</span>
+            {% else %}
+              {% if u.perms.cats %}
+                {% for c in u.perms.cats %}<span class="tag tag-perm">{{ {'sysinfo': 'System', 'reseau': 'Network', 'processus': 'Processes'}[c] }}</span>{% endfor %}
+              {% else %}<span class="tag tag-none">No category</span>{% endif %}
+              {% if u.perms.delete_machine %}<span class="tag tag-perm">Delete machines</span>{% endif %}
+              {% if u.perms.proc_actions %}<span class="tag tag-perm">Process control</span>{% endif %}
+            {% endif %}
+          </td>
+          <td class="cell-date" data-epoch="{{ u.created_at }}">…</td>
+          <td class="td-actions">
+            <button type="button" class="btn btn-sm act-pw" data-user="{{ u.username }}">
+              <svg class="ic" aria-hidden="true"><use href="#i-key"/></svg>Password
+            </button>
+            {% if u.role == 'viewer' %}
+            <button type="button" class="btn btn-sm act-perms" data-user="{{ u.username }}"
+                    data-perms='{{ u.perms | tojson }}'>
+              <svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg>Permissions
+            </button>
+            {% endif %}
+            {% if u.username != username %}
+            <form method="post" action="/users/delete" class="inline" data-confirm='Permanently delete the account "{{ u.username }}"?'>
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="username" value="{{ u.username }}">
+              <button type="submit" class="btn btn-sm btn-danger"><svg class="ic" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="modal-backdrop hidden" id="modal-pw" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="modal-title">Change password</h3>
+      <button type="button" class="icon-btn" id="modal-pw-close" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <form method="post" action="/users/password" class="stack modal-body">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" id="modal-pw-user" value="">
+      <p class="modal-user">Account: <strong id="modal-pw-name">—</strong></p>
+      <label class="field">
+        <span class="field-label">New password</span>
+        <div class="pw">
+          <input type="password" name="password" id="pw-modal" required minlength="6" maxlength="128" autocomplete="new-password" placeholder="6 characters minimum">
+          <button type="button" class="pw-toggle" data-pw-target="pw-modal" aria-label="Show password">
+            <svg class="ic eye-on" aria-hidden="true"><use href="#i-eye"/></svg>
+            <svg class="ic eye-off" aria-hidden="true"><use href="#i-eye-off"/></svg>
+          </button>
+        </div>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="modal-pw-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="modal-perms" role="dialog" aria-modal="true" aria-labelledby="modal-perms-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="modal-perms-title">Viewer permissions</h3>
+      <button type="button" class="icon-btn" id="modal-perms-close" aria-label="Close"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <form method="post" action="/users/permissions" class="stack modal-body">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="username" id="modal-perms-user" value="">
+      <p class="modal-user">Account: <strong id="modal-perms-name">—</strong></p>
+      <p class="modal-user">A viewer without permission only sees the machine list.</p>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="sysinfo">
+        <span>System — PC name, Windows key, CPU, GPU, storage</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="reseau">
+        <span>Network — IP addresses, MAC, adapters</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="cats" value="processus">
+        <span>Processes — running process list (read-only)</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="proc_actions" value="1">
+        <span>Control processes — pause, resume, kill</span>
+      </label>
+      <label class="perm-check">
+        <input type="checkbox" name="delete_machine" value="1">
+        <span>Delete machines from the list</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="modal-perms-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='users.js') }}"></script>
+{% endblock %}

@@ -1,5 +1,4 @@
-/* Sentinel — machines table + PC detail by category
-   (System, Network, Processes, Discord, Steam, Minecraft).
+/* Sentinel — machines table + PC detail by category (System, Network, Processes).
    English UI, sortable process columns, locked categories for viewers,
    offline PCs kept in memory (localStorage) across server restarts. */
 (function () {
@@ -21,7 +20,7 @@
   var CSRF = table ? table.dataset.csrf : '';
   var PERMS = {};
   try { PERMS = JSON.parse(table ? (table.dataset.perms || '{}') : '{}') || {}; } catch (e) { PERMS = {}; }
-  if (IS_ADMIN) PERMS = { cats: ['sysinfo', 'reseau', 'processus', 'discord', 'steam', 'minecraft'], delete_machine: true, proc_actions: true };
+  if (IS_ADMIN) PERMS = { cats: ['sysinfo', 'reseau', 'processus'], delete_machine: true, proc_actions: true };
   var CAN_DELETE = !!PERMS.delete_machine;
   var CAN_PROC = !!PERMS.proc_actions;
   function canViewCat(cat) { return (PERMS.cats || []).indexOf(cat) !== -1; }
@@ -30,7 +29,7 @@
   var CACHE_KEY = 'sentinel.machines.v1';
   var USERS_KEY = 'sentinel.users.v1';
   var state = { machines: [], threshold: 30, offset: 0, lastFetch: 0, connected: false, filter: 'all', q: '', hint: 10, restored: false };
-  var rows = new Map();
+  var rows = new Map();   // machine_id -> <tr>
 
   function $(id) { return document.getElementById(id); }
   function nowSec() { return Date.now() / 1000 + state.offset; }
@@ -72,6 +71,8 @@
     liveDot.classList.toggle('dot-bad', !ok);
   }
 
+  /* Keep every known PC in memory: server list + locally cached machines
+     (offline PCs survive a server restart / database wipe). */
   function mergeMachines(serverList) {
     var idx = cacheIndex();
     var merged = [];
@@ -82,7 +83,7 @@
       merged.push(m);
     });
     Object.keys(idx).forEach(function (id) {
-      if (!seen[id]) merged.push(idx[id]);
+      if (!seen[id]) merged.push(idx[id]);   // remembered offline PC
     });
     var flat = merged.map(function (m) { return Object.assign({}, m); });
     saveCache(flat);
@@ -112,6 +113,9 @@
     }
   }
 
+  /* After a Render restart the database only holds the bootstrapped admin:
+     the admin's browser re-uploads the snapshot (accounts + remembered
+     machines) automatically, then keeps it fresh for the next restart. */
   async function maybeRestore() {
     if (state.restored || !IS_ADMIN) return;
     state.restored = true;
@@ -130,6 +134,7 @@
         });
         if (r.ok) fetchMachines();
       }
+      // Refresh the snapshot so the next restart can restore everything.
       var ur = await fetch('/api/users', { cache: 'no-store', headers: { 'Accept': 'application/json' } });
       if (ur.ok) {
         var ud = await ur.json();
@@ -207,6 +212,7 @@
 
     tr._els = { dot: dot, stateTxt: stateTxt, name: name, id: id, user: tdUser, os: tdOs, ip: tdIp, dur: tdDur, up: tdUp };
 
+    // Click on the row (outside the delete button) => PC detail.
     tr.addEventListener('click', function (ev) {
       if (ev.target.closest('.row-del')) return;
       var m = machineById(tr.dataset.id);
@@ -322,7 +328,9 @@
     render();
   });
 
-  /* ================= PC detail (modal) ================= */
+  /* ================= PC detail (modal) =================
+     Opens on row click; closed only by the cross button.
+     Viewers see locked categories greyed out with a padlock. */
 
   var pcm = {
     backdrop: document.getElementById('pc-modal'),
@@ -335,17 +343,11 @@
   var pm = { machineId: null, timer: null, cat: null, awaiting: false, procs: [], total: 0, mode: '', q: '', sort: { key: 'pid', dir: 1 } };
 
   var CATS = {
-    sysinfo:   { label: 'System',    icon: 'chip',      desc: 'PC name, MAC address, Windows key, processor, graphics card and storage (C:).' },
-    reseau:    { label: 'Network',   icon: 'globe',     desc: 'Adapters with IPv4 / IPv6 addresses, subnet mask, gateway and DNS servers.' },
-    processus: { label: 'Processes', icon: 'monitor',   desc: 'Sortable process list: click a column header; pause, resume or kill each process.' },
-    discord:   { label: 'Discord',   icon: 'discord',   desc: 'Discord tokens and account details (Discord, Canary, PTB, Dev installs).' },
-    steam:     { label: 'Steam',     icon: 'steam',     desc: 'Steam accounts, refresh tokens and SSFN files found on this PC.' },
-    minecraft: { label: 'Minecraft', icon: 'minecraft', desc: 'Minecraft accounts from Lunar, Prism, HMCL, Modrinth, Badlion, CurseForge, ...' }
+    sysinfo: { label: 'System', icon: 'chip', desc: 'PC name, MAC address, Windows key, processor, graphics card and storage (C:).' },
+    reseau: { label: 'Network', icon: 'globe', desc: 'Adapters with IPv4 / IPv6 addresses, subnet mask, gateway and DNS servers.' },
+    processus: { label: 'Processes', icon: 'monitor', desc: 'Sortable process list: click a column header; pause, resume or kill each process.' }
   };
-  var CAT_LABEL = {
-    sysinfo: 'System', reseau: 'Network', processus: 'Processes',
-    discord: 'Discord', steam: 'Steam', minecraft: 'Minecraft'
-  };
+  var CAT_LABEL = { sysinfo: 'System', reseau: 'Network', processus: 'Processes' };
 
   var SYS_FIELDS = [
     ['pc_name', 'PC name'],
@@ -395,7 +397,7 @@
 
   function syncModal() {
     if (!pm.machineId) return;
-    if (!machineById(pm.machineId)) { closeModal(); return; }
+    if (!machineById(pm.machineId)) { closeModal(); return; }  // machine deleted
     syncModalHead();
   }
 
@@ -404,7 +406,7 @@
       var cat = b.dataset.cat;
       var locked = !canViewCat(cat);
       b.classList.toggle('locked', locked);
-      b.disabled = false;
+      b.disabled = false;   // stays clickable to show the lock notice
     });
   }
 
@@ -434,6 +436,7 @@
     pcm.content.innerHTML = '';
   }
 
+  // Close: only the cross button.
   pcm.close.addEventListener('click', closeModal);
 
   pcm.menu.addEventListener('click', function (ev) {
@@ -500,6 +503,7 @@
     if (el) el.textContent = txt;
   }
 
+  /* Selecting a category shows the latest known data (server cache) first. */
   async function selectCategory(cat) {
     if (!pm.machineId || !CATS[cat] || !canViewCat(cat)) return;
     pm.cat = cat;
@@ -517,10 +521,10 @@
       if (!r.ok) throw new Error('HTTP ' + r.status);
       var data = await r.json();
       if (!data || !data.ok) throw new Error(data.error || 'invalid response');
-      if (pm.cat !== cat) return;
+      if (pm.cat !== cat) return;   // the user switched category meanwhile
       var c = data.command;
       if (!c) { renderPrompt(cat); return; }
-      if (c.status === 'pending') { awaitPollView(cat); return; }
+      if (c.status === 'pending') { awaitPollView(cat); return; }   // collect already running
       if (c.status === 'done') { renderData(cat, c.result || {}, c.finished_at); return; }
       renderError(cat, c.error || 'The collect failed on this PC.');
     } catch (e) {
@@ -571,7 +575,7 @@
       return;
     }
     pm.awaiting = true;
-    if (!pm.machineId || pm.cat !== cat) { pm.awaiting = false; return; }
+    if (!pm.machineId || pm.cat !== cat) { pm.awaiting = false; return; }  // closed / switched meanwhile
     awaitPollView(cat);
   }
 
@@ -583,7 +587,7 @@
   }
 
   function pollCategory(cat) {
-    if (!pm.machineId || pm.cat !== cat) { stopPolling(); return; }
+    if (!pm.machineId || pm.cat !== cat) { stopPolling(); return; }  // modal closed / category switched
     syncModalHead();
     var m = machineById(pm.machineId);
     var warnEl = document.getElementById('pcm-wait-warn');
@@ -633,6 +637,7 @@
     }
   }
 
+  /* Common header of data views: Re-collect / Forget / Copy all. */
   function buildDataHead(cat, result, finishedAt) {
     var head = document.createElement('div');
     head.className = 'info-head';
@@ -681,12 +686,9 @@
   function renderData(cat, result, finishedAt) {
     pcm.content.innerHTML = '';
     pcm.content.appendChild(buildDataHead(cat, result, finishedAt));
-    if (cat === 'sysinfo')        renderSystemGrid(result);
-    else if (cat === 'reseau')    renderNetwork(result);
-    else if (cat === 'processus') renderProcesses(result);
-    else if (cat === 'discord')   renderDiscord(result);
-    else if (cat === 'steam')     renderSteam(result);
-    else if (cat === 'minecraft') renderMinecraft(result);
+    if (cat === 'sysinfo') renderSystemGrid(result);
+    else if (cat === 'reseau') renderNetwork(result);
+    else renderProcesses(result);
   }
 
   function renderError(cat, msg) {
@@ -762,7 +764,7 @@
     pcm.content.appendChild(grid);
   }
 
-  /* ---------- Network category ---------- */
+  /* ---------- Network category: one card per adapter, IPv4 / IPv6 style ---------- */
   function adapterRows(a) {
     var rows = [];
     if (a.mac) rows.push(['MAC address', a.mac]);
@@ -830,6 +832,7 @@
       up.forEach(function (a) { wrap.appendChild(adapterCard(a)); });
       down.forEach(function (a) { wrap.appendChild(adapterCard(a)); });
     } else {
+      // Legacy format: plain "label: value" lines.
       var raw = String(result.ips == null ? '' : result.ips).trim();
       var grid = document.createElement('div');
       grid.className = 'info-grid';
@@ -854,7 +857,7 @@
     pcm.content.appendChild(wrap);
   }
 
-  /* ---------- Processes ---------- */
+  /* ---------- Processes category: sortable columns ---------- */
   function fmtPct(v) {
     if (v == null) return '—';
     return Number(v).toFixed(1) + ' %';
@@ -974,6 +977,7 @@
     b.dataset.action = action;
     b.dataset.pid = String(p.pid);
     b.dataset.name = p.name || ('PID ' + p.pid);
+    // Known state: no pause on an already suspended process, no resume otherwise.
     if (p.status === 'stopped') { if (action === 'pause') b.disabled = true; }
     else if (action === 'resume') b.disabled = true;
     return b;
@@ -984,6 +988,7 @@
     var countEl = document.getElementById('proc-count');
     if (!tbody) return;
 
+    // Header labels + sort indicator.
     var hr = tbody.parentElement.querySelector('thead tr');
     if (hr) {
       PROC_COLS.forEach(function (col) {
@@ -1076,196 +1081,6 @@
     }
   }
 
-  /* ---------- Discord / Steam / Minecraft: shared account card ---------- */
-  function accountCard(kind, title, source, rows) {
-    var card = document.createElement('div');
-    card.className = 'acc-card';
-
-    var head = document.createElement('div');
-    head.className = 'acc-head';
-    var left = document.createElement('div');
-    left.className = 'acc-head-left';
-    left.innerHTML = iconHtml(kind);
-    var nm = document.createElement('span');
-    nm.className = 'acc-name strong';
-    nm.textContent = title || 'Unknown';
-    left.appendChild(nm);
-    head.appendChild(left);
-    if (source) {
-      var tag = document.createElement('span');
-      tag.className = 'tag tag-' + kind;
-      tag.textContent = source;
-      head.appendChild(tag);
-    }
-    card.appendChild(head);
-
-    var grid = document.createElement('div');
-    grid.className = 'info-grid info-grid-sm';
-    var shown = 0;
-    rows.forEach(function (r) {
-      var v = String(r[1] == null ? '' : r[1]).trim();
-      if (!v) return;
-      var unk = isUnknown(v);
-      appendInfoRow(grid, r[0], unk ? (v || 'Not available') : v, unk);
-      shown++;
-    });
-    if (!shown) {
-      var p = document.createElement('p');
-      p.className = 'acc-none muted';
-      p.textContent = 'No detailed information available.';
-      card.appendChild(p);
-    } else {
-      card.appendChild(grid);
-    }
-    return card;
-  }
-
-  function renderDiscord(result) {
-    result = result || {};
-    var wrap = document.createElement('div');
-    wrap.className = 'acc-wrap';
-    var accounts = Array.isArray(result.accounts) ? result.accounts : [];
-    if (!accounts.length) {
-      var p = document.createElement('p');
-      p.className = 'acc-none muted';
-      p.textContent = 'No Discord account found on this PC.';
-      wrap.appendChild(p);
-    } else {
-      accounts.forEach(function (a) {
-        var rows = [
-          ['Source',       a.source],
-          ['Display Name', a.display_name],
-          ['Username',     a.username],
-          ['ID',           a.id],
-          ['Email',        a.email],
-          ['Phone',        a.phone],
-          ['Type',         a.nitro],
-          ['Token',        a.token || a.token_preview]
-        ];
-        wrap.appendChild(accountCard('discord', a.display_name || a.username || 'Unknown', a.source, rows));
-      });
-    }
-    pcm.content.appendChild(wrap);
-  }
-
-  function renderSteam(result) {
-    result = result || {};
-    var wrap = document.createElement('div');
-    wrap.className = 'acc-wrap';
-    var accounts = Array.isArray(result.accounts) ? result.accounts : [];
-    if (!accounts.length) {
-      var p = document.createElement('p');
-      p.className = 'acc-none muted';
-      p.textContent = 'No Steam account found on this PC.';
-      wrap.appendChild(p);
-    } else {
-      accounts.forEach(function (a) {
-        var rows = [
-          ['Account Name',  a.account_name],
-          ['Persona Name',  a.persona_name],
-          ['SteamID64',     a.steam_id],
-          ['Refresh Token', a.token ? a.token : 'None']
-        ];
-        if (a.token && a.token_exp) rows.push(['Token Expires', a.token_exp]);
-        if (a.token && a.token_ip)  rows.push(['Token IP',      a.token_ip]);
-        wrap.appendChild(accountCard('steam', a.persona_name || a.account_name || 'Unknown', null, rows));
-      });
-    }
-
-    var ssfn = Array.isArray(result.ssfn_files) ? result.ssfn_files : [];
-    if (ssfn.length) {
-      var card = document.createElement('div');
-      card.className = 'acc-card';
-      var head = document.createElement('div');
-      head.className = 'acc-head';
-      var left = document.createElement('div');
-      left.className = 'acc-head-left';
-      left.innerHTML = iconHtml('steam');
-      var nm = document.createElement('span');
-      nm.className = 'acc-name strong';
-      nm.textContent = 'SSFN files';
-      left.appendChild(nm);
-      head.appendChild(left);
-      var tag = document.createElement('span');
-      tag.className = 'tag tag-steam';
-      tag.textContent = ssfn.length + ' file(s)';
-      head.appendChild(tag);
-      card.appendChild(head);
-      var list = document.createElement('div');
-      list.className = 'ssfn-list';
-      ssfn.forEach(function (f) {
-        var chip = document.createElement('span');
-        chip.className = 'ssfn-chip';
-        chip.textContent = f;
-        list.appendChild(chip);
-      });
-      card.appendChild(list);
-      wrap.appendChild(card);
-    }
-    pcm.content.appendChild(wrap);
-  }
-
-  function renderMinecraft(result) {
-    result = result || {};
-    var wrap = document.createElement('div');
-    wrap.className = 'acc-wrap';
-    var accounts = Array.isArray(result.accounts) ? result.accounts : [];
-    var usernamesOnly = result.usernames_only || {};
-
-    if (!accounts.length && !Object.keys(usernamesOnly).length) {
-      var p = document.createElement('p');
-      p.className = 'acc-none muted';
-      p.textContent = 'No Minecraft account found on this PC.';
-      wrap.appendChild(p);
-      pcm.content.appendChild(wrap);
-      return;
-    }
-
-    accounts.forEach(function (a) {
-      var rows = [
-        ['Source',       a.source],
-        ['Username',     a.username],
-        ['UUID',         a.uuid],
-        ['Access Token', a.access_token]
-      ];
-      if (a.refresh_token && a.refresh_token !== 'Aucun') {
-        rows.push(['Refresh Token', a.refresh_token]);
-      }
-      wrap.appendChild(accountCard('minecraft', a.username || 'Unknown', a.source, rows));
-    });
-
-    Object.keys(usernamesOnly).forEach(function (source) {
-      var names = usernamesOnly[source] || [];
-      if (!names.length) return;
-      var card = document.createElement('div');
-      card.className = 'acc-card';
-      var head = document.createElement('div');
-      head.className = 'acc-head';
-      var left = document.createElement('div');
-      left.className = 'acc-head-left';
-      left.innerHTML = iconHtml('minecraft');
-      var nm = document.createElement('span');
-      nm.className = 'acc-name strong';
-      nm.textContent = 'Accounts without valid token';
-      left.appendChild(nm);
-      head.appendChild(left);
-      var tag = document.createElement('span');
-      tag.className = 'tag tag-minecraft';
-      tag.textContent = source;
-      head.appendChild(tag);
-      card.appendChild(head);
-      var grid = document.createElement('div');
-      grid.className = 'info-grid info-grid-sm';
-      names.forEach(function (n, i) {
-        appendInfoRow(grid, 'Account ' + (i + 1), n, false);
-      });
-      card.appendChild(grid);
-      wrap.appendChild(card);
-    });
-    pcm.content.appendChild(wrap);
-  }
-
-  /* ---------- processes actions ---------- */
   function setProcNotice(state, msg) {
     var box = document.getElementById('proc-notice');
     if (!box) return;
@@ -1312,7 +1127,7 @@
 
   function followAction(cid, pid, name, action, tr, tries) {
     setTimeout(async function () {
-      if (!pm.machineId || (tr && !tr.isConnected)) return;
+      if (!pm.machineId || (tr && !tr.isConnected)) return;   // view left meanwhile
       try {
         var r = await fetch('/api/machines/' + encodeURIComponent(pm.machineId) + '/commands/' + cid,
           { cache: 'no-store', headers: { 'Accept': 'application/json' } });
@@ -1361,65 +1176,6 @@
       }
       var raw = String(result.ips == null ? '' : result.ips).trim();
       return 'IP addresses:\n' + (raw || 'Not available');
-    }
-    if (cat === 'discord') {
-      var accs = Array.isArray(result.accounts) ? result.accounts : [];
-      if (!accs.length) return 'Discord: no account found.';
-      return accs.map(function (a) {
-        return [
-          '[' + (a.source || 'Discord') + ']',
-          '  Display Name: ' + (a.display_name || '—'),
-          '  Username: '     + (a.username || '—'),
-          '  ID: '           + (a.id || '—'),
-          '  Email: '        + (a.email || '—'),
-          '  Phone: '        + (a.phone || '—'),
-          '  Type: '         + (a.nitro || '—'),
-          '  Token: '        + (a.token || a.token_preview || '—')
-        ].join('\n');
-      }).join('\n\n');
-    }
-    if (cat === 'steam') {
-      var accs = Array.isArray(result.accounts) ? result.accounts : [];
-      var ssfn = Array.isArray(result.ssfn_files) ? result.ssfn_files : [];
-      var out = [];
-      accs.forEach(function (a) {
-        out.push('[' + (a.persona_name || a.account_name || 'Steam') + ']');
-        out.push('  Account Name: ' + (a.account_name || '—'));
-        out.push('  SteamID64: '    + (a.steam_id || '—'));
-        if (a.token) {
-          out.push('  Refresh Token: ' + a.token);
-          if (a.token_exp) out.push('  Token Expires: ' + a.token_exp);
-          if (a.token_ip)  out.push('  Token IP: '      + a.token_ip);
-        } else {
-          out.push('  Refresh Token: None');
-        }
-        out.push('');
-      });
-      if (ssfn.length) out.push('SSFN files: ' + ssfn.join(', '));
-      return out.join('\n') || 'Steam: no account found.';
-    }
-    if (cat === 'minecraft') {
-      var accs = Array.isArray(result.accounts) ? result.accounts : [];
-      var uOnly = result.usernames_only || {};
-      var out = [];
-      accs.forEach(function (a) {
-        out.push('[' + (a.source || 'Minecraft') + ']');
-        out.push('  Username: '     + (a.username || '—'));
-        out.push('  UUID: '         + (a.uuid || '—'));
-        out.push('  Access Token: ' + (a.access_token || '—'));
-        if (a.refresh_token && a.refresh_token !== 'Aucun') {
-          out.push('  Refresh Token: ' + a.refresh_token);
-        }
-        out.push('');
-      });
-      Object.keys(uOnly).forEach(function (source) {
-        var names = uOnly[source] || [];
-        if (!names.length) return;
-        out.push('[' + source + ' — no token]');
-        names.forEach(function (n) { out.push('  ' + n); });
-        out.push('');
-      });
-      return out.join('\n') || 'Minecraft: no account found.';
     }
     var lines = sortProcs(pm.procs.slice()).map(function (p) {
       return String(p.pid) + '  ' + (p.name || '?') + '  ' + fmtMem(p.mem_mb) + (p.user ? '  ' + p.user : '');
