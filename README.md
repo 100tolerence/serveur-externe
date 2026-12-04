@@ -1,7 +1,7 @@
 # Sentinel — PC supervision panel
 
 Flask server + web panel (dark UI) deployed on Render, with a small client
-agent that runs on each supervised Windows PC.
+agent that runs on each supervised Windows PC.sss
 
 ## Deploy the server (Render, free plan)
 
