@@ -510,3 +510,29 @@ select { appearance: none; padding-right: 30px;
 }
 .ka-toast.is-ok { border-color: color-mix(in srgb, var(--ok) 55%, transparent); color: var(--ok); }
 .ka-toast.is-bad { border-color: color-mix(in srgb, var(--bad) 55%, transparent); color: var(--bad); }
+.ka-conn-form input[type="text"] {
+  width: 320px; max-width: 60vw;
+}
+
+/* ---------- Keys (own license system) ---------- */
+.ka-chip.is-warn { color: #e0a13e; border-color: color-mix(in srgb, #e0a13e 45%, transparent); background: color-mix(in srgb, #e0a13e 10%, transparent); }
+.hk-upload { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.hk-gen-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+.hk-gen-grid .ka-field { margin-top: 0; }
+.hk-gen-note { grid-column: 1 / -1; }
+.hk-gen-grid select,
+.hk-gen-grid input {
+  height: 36px; padding: 0 10px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line-2); border-radius: var(--r);
+}
+.hk-gen-hint { margin: 12px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
+.hk-created-list {
+  display: flex; flex-direction: column; gap: 6px; margin: 4px 0 14px;
+  max-height: 220px; overflow-y: auto;
+  background: var(--bg); border: 1px solid var(--line-2); border-radius: var(--r); padding: 10px;
+}
+.hk-created-key {
+  font-family: var(--mono); font-size: 12.5px; color: var(--text);
+  padding: 5px 8px; background: var(--raised); border: 1px solid var(--line-2); border-radius: 6px;
+  user-select: all; word-break: break-all;
+}

@@ -12,7 +12,7 @@
     <nav class="nav" aria-label="Main navigation">
       <a href="/" class="nav-item {% if active == 'machines' %}active{% endif %}">{{ ic('monitor') }}<span>Machines</span></a>
       {% if role == 'admin' %}
-      <a href="/keyauth" class="nav-item {% if active == 'keyauth' %}active{% endif %}">{{ ic('key') }}<span>KeyAuth</span></a>
+      <a href="/keys" class="nav-item {% if active == 'keys' %}active{% endif %}">{{ ic('key') }}<span>Keys</span></a>
       <a href="/users" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
       {% endif %}
     </nav>

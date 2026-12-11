@@ -9,6 +9,10 @@ Roles:
   * Serves the web panel protected by username + password.
   * Lets admins create / manage accounts from the Users page, with per-viewer
     permissions (category access, delete machines, process actions).
+  * Runs the WHOLE license system of Hermure (no external KeyAuth): keys are generated
+    from the panel (HERMURE-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX), the app redeems them on
+    POST /api/app/redeem (HWID check + .exe hash check), and admins can suspend / reset
+    HWID / delete / export any key from the Keys page.
 
 Render free tier wipes the disk on every restart, so the panel keeps a
 snapshot in the browser (localStorage) and offers POST /api/restore to
@@ -52,8 +56,10 @@ app.config.update(
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER") or os.environ.get("SENTINEL_SECURE_COOKIES") == "1"),
     PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
-    # Tiny heartbeat, but the process list of a PC can exceed 16 KB.
-    MAX_CONTENT_LENGTH=512 * 1024,
+    # Tiny heartbeat, but the process list of a PC can exceed 16 KB — and the Keys
+    # page uploads the Hermure .exe (a few MB) to compute its SHA-256 hash. The
+    # generous ceiling stays global; every endpoint validates its own input size.
+    MAX_CONTENT_LENGTH=512 * 1024 * 1024,
 )
 
 
@@ -127,6 +133,24 @@ SCHEMA = (
     CREATE TABLE IF NOT EXISTS app_kv (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS keys (
+        key         TEXT PRIMARY KEY,
+        duration    REAL NOT NULL DEFAULT 0,
+        unit        TEXT NOT NULL DEFAULT 'day',
+        note        TEXT NOT NULL DEFAULT '',
+        genby       TEXT NOT NULL DEFAULT '',
+        gendate     DOUBLE PRECISION NOT NULL,
+        hwid        TEXT NOT NULL DEFAULT '',
+        usedby      TEXT NOT NULL DEFAULT '',
+        first_used  DOUBLE PRECISION NOT NULL DEFAULT 0,
+        last_seen   DOUBLE PRECISION NOT NULL DEFAULT 0,
+        last_ip     TEXT NOT NULL DEFAULT '',
+        expires     DOUBLE PRECISION NOT NULL DEFAULT 0,
+        suspended   INTEGER NOT NULL DEFAULT 0,
+        susp_reason TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -797,6 +821,7 @@ def api_state():
         ok=True,
         users_count=db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"],
         machines_count=db.execute("SELECT COUNT(*) AS n FROM machines").fetchone()["n"],
+        keys_count=db.execute("SELECT COUNT(*) AS n FROM keys").fetchone()["n"],
         now=time.time(),
     )
 
@@ -1081,24 +1106,39 @@ def _security_headers(resp):
     return resp
 
 
-# ------------------------------------------------------------------ KeyAuth (Seller API)
-# The KeyAuth category of the panel: every LICENSE of the application, with its duration,
-# who generated it, whether it is used / by whom, its note — and the remote actions
-# (ban, edit note, delete, HWID reset). The panel PROXIES the KeyAuth Seller API
-# (https://keyauth.win/api/seller/ per the official docs) server-side: the seller key
-# never reaches the browser. It is stored in the local SQLite AND, for Render (the free
-# plan wipes the disk on every restart), in the KEYAUTH_SELLERKEY environment variable —
-# env first, so the licenses keep loading after any restart without re-pasting the key.
-# NOTE: keyauth.win answers JSON to server-side clients; keyauth.cc (the legacy host,
-# /api/seller/global/seller/) stays as a fallback — some datacenter IPs get a Cloudflare
-# block page there. IMPORTANT: KeyAuth answers JSON bodies EVEN ON HTTP 4xx/5xx (e.g.
-# "Seller key should be 32 characters long" with HTTP 404) — the body must ALWAYS be
-# read and parsed, whatever the status code, or real key errors look like outages.
-KA_API = "https://keyauth.win/api/seller/"
-KA_FALLBACK_API = "https://keyauth.cc/api/seller/global/seller/"
-KA_SELLERKEY_ENV = (os.environ.get("KEYAUTH_SELLERKEY") or "").strip()
-KA_TIMEOUT = 15
-KA_ACTIONS = ("ban", "banuser", "unbanuser", "resethwid", "note", "unban", "delete")
+# ------------------------------------------------------------------ Hermure Keys (100% local, no external service)
+# The whole license system lives HERE: keys are generated from the panel in the
+# HERMURE-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX format, the application redeems them on
+# POST /api/app/redeem (HWID check + SHA-256 check of its own .exe) and every remote
+# action (suspend / resume, HWID reset, note, delete) is a plain SQL UPDATE on this
+# server. Nothing ever leaves Render — no KeyAuth, no Seller API, nothing to reach
+# outside. Persistence follows the same model as the machines: SQLite on disk AND a
+# browser snapshot (localStorage) that re-seeds the table after a Render restart,
+# PLUS a JSON export/import for a durable backup in the admin's hands.
+import hashlib
+import string
+
+KEY_PREFIX = "HERMURE"
+KEY_CHARS = string.ascii_letters + string.digits          # 62 characters: 0-9 a-z A-Z
+KEY_RE = re.compile(r"HERMURE-[0-9A-Za-z]{6}(?:-[0-9A-Za-z]{6}){4}")
+KEY_MAX_CREATE = 100
+KEY_UPLOAD_MAX = 256 * 1024 * 1024                        # the .exe stays far below this
+KEY_UNITS = {                                             # seconds per unit (lifetime: 0 = never expires)
+    "min": 60.0,
+    "hour": 3600.0,
+    "day": 86400.0,
+    "month": 30 * 86400.0,
+    "year": 365 * 86400.0,
+    "lifetime": 0.0,
+}
+KEY_UNIT_LABELS = {
+    "min": "minute", "hour": "hour", "day": "day",
+    "month": "month", "year": "year", "lifetime": "Lifetime",
+}
+HASH_RE = re.compile(r"[0-9a-fA-F]{64}")
+APP_HASH_ENV = (os.environ.get("HERMURE_APP_HASH") or "").strip().lower()
+
+_app_hash = hashlib.sha256
 
 
 def _kv_get(db, key, default=""):
@@ -1114,255 +1154,454 @@ def _kv_set(db, key, value):
     )
 
 
-def _ka_masked(key):
-    if not key:
-        return ""
-    if len(key) <= 12:
-        return key[:4] + "…"
-    return key[:6] + "…" + key[-4:]
+# ── key generation ───────────────────────────────────────────────────────────────────────
+def _gen_key():
+    groups = ["".join(secrets.choice(KEY_CHARS) for _ in range(6)) for _ in range(5)]
+    return KEY_PREFIX + "-" + "-".join(groups)
 
 
-def _ka_get(params):
-    """GET on the KeyAuth Seller API (primary host, then the legacy mirror).
-    The body is read and parsed on EVERY status code — KeyAuth answers its error
-    messages in a JSON body carried by HTTP 404/400 ("Seller key should be 32
-    characters long…"), and treating those as network outages is exactly what made
-    the licenses never load. Only a non-JSON answer (Cloudflare HTML block page,
-    empty body) counts as unreachable. Returns (ok, data_or_message)."""
-    import urllib.parse
-    import urllib.request
-    import urllib.error
-
-    qs = urllib.parse.urlencode(params)
-    last = "KeyAuth unreachable"
-    for base in (KA_API, KA_FALLBACK_API):
-        req = urllib.request.Request(
-            base + "?" + qs, headers={"User-Agent": "Sentinel-Panel/2.0", "Accept": "application/json"}
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=KA_TIMEOUT) as resp:
-                body = resp.read(2_000_000)
-        except urllib.error.HTTPError as exc:
-            # a JSON error body rides on the HTTP error: read it instead of dropping it
-            try:
-                body = exc.read(2_000_000)
-            except Exception:  # noqa: BLE001
-                last = "KeyAuth unreachable (HTTP %s)." % exc.code
-                continue
-        except Exception as exc:  # noqa: BLE001
-            # a Cloudflare challenge page answers HTML (or the connection dies): named clearly
-            last = "KeyAuth unreachable (%s)." % exc.__class__.__name__
-            continue
-        try:
-            data = json.loads(body.decode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001
-            last = "KeyAuth answered a block page (Cloudflare) — try again later."
-            continue
-        if not isinstance(data, dict):
-            last = "KeyAuth answered a block page (Cloudflare) — try again later."
-            continue
-        return bool(data.get("success")), data
-    return False, {"message": last}
+def _valid_key(key):
+    return bool(KEY_RE.fullmatch(key or ""))
 
 
-# Field order of a positional (list) row of the Seller API "fetchallkeys" answer
-# (key, expiry in days, level, generated by, used-at unix or 0, generated-at unix,
-# used by, note, status).
-KA_LIST_FIELDS = ("key", "expiry", "level", "genby", "usedat", "gendate", "usedby", "note", "status")
+def _valid_hwid(hwid):
+    return bool(hwid) and 8 <= len(hwid) <= 64 and re.fullmatch(r"[ -~]+", hwid or "") is not None
 
 
-def _ka_key_info(raw):
-    """Normalizes one license row of the Seller API across field-name variants —
-    rows come either as objects ({"key": …, "expiry": …}) or as positional lists."""
-    if isinstance(raw, (list, tuple)):
-        raw = {name: (raw[i] if i < len(raw) else "") for i, name in enumerate(KA_LIST_FIELDS)}
-    if not isinstance(raw, dict):
-        return None
-    status = str(raw.get("status") or "")
-    status_l = status.lower()
-    # "Not Used" CONTAINS "used" as a substring: test the exact forms
-    is_used = (status_l == "used") or ("used" in status_l and "not used" not in status_l)
-    return {
-        "key": str(raw.get("key") or ""),
-        "expiry": str(raw.get("expiry") or raw.get("duration") or ""),
-        "genby": str(raw.get("genby") or raw.get("genkey") or ""),
-        "gendate": str(raw.get("gendate") or ""),
-        "status": status,
-        "used": is_used or bool(raw.get("usedby_by")) or bool(raw.get("used_by")),
-        "usedby": str(raw.get("usedby_by") or raw.get("used_by") or raw.get("usedby") or ""),
-        "note": str(raw.get("note") or ""),
-        "level": str(raw.get("level") or ""),
-        "banned": bool(raw.get("banned")) or ("ban" in status_l and "unban" not in status_l),
-    }
+def _duration_seconds(duration, unit):
+    """Seconds a fresh key will stay valid once activated (0 = lifetime)."""
+    if unit == "lifetime":
+        return 0.0
+    return float(duration) * KEY_UNITS[unit]
 
 
-def _ka_sellerkey(db):
-    """The effective Seller key: the one saved from the panel, else the KEYAUTH_SELLERKEY
-    environment variable (survives the Render restarts that wipe the SQLite disk)."""
-    stored = _kv_get(db, "keyauth_sellerkey")
+def _key_status(row, now):
+    """suspended > expired > unused > active — one word for the panel chip."""
+    if row["suspended"]:
+        return "suspended"
+    if not row["hwid"]:
+        return "unused"
+    if row["expires"] and now >= row["expires"]:
+        return "expired"
+    return "active"
+
+
+def _key_row_json(row, now):
+    d = dict(row)
+    d["suspended"] = bool(d["suspended"])
+    d["status"] = _key_status(row, now)
+    return d
+
+
+# ── .exe hash (the anti-forgery lock) ────────────────────────────────────────────────────
+def _app_hash_effective(db):
+    """The hash saved from the panel wins; the HERMURE_APP_HASH environment variable
+    (Render) keeps the lock alive across the restarts that wipe the disk."""
+    stored = _kv_get(db, "app_hash", "").strip().lower()
     if stored:
         return stored
-    return KA_SELLERKEY_ENV
+    return APP_HASH_ENV
 
 
-@app.route("/keyauth", methods=["GET"])
-@admin_required
-def keyauth_page():
+def _app_hash_masked(h):
+    if not h:
+        return ""
+    return h[:8] + "…" + h[-8:]
+
+
+def _app_hash_meta(db):
+    raw = _kv_get(db, "app_hash_meta", "")
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+# ── anti brute-force on the public redeem endpoint ───────────────────────────────────────
+_redeem_lock = threading.Lock()
+_redeem_hits = {}
+REDEEM_MAX_PER_MIN = 30
+
+
+def _redeem_allowed(ip):
+    with _redeem_lock:
+        now = time.time()
+        if len(_redeem_hits) > 8000:                      # tiny housekeeping, memory stays flat
+            for k in [k for k, v in _redeem_hits.items() if not v or now - v[-1] > 600]:
+                _redeem_hits.pop(k, None)
+        hits = [t for t in _redeem_hits.get(ip, []) if now - t < 60]
+        if len(hits) >= REDEEM_MAX_PER_MIN:
+            _redeem_hits[ip] = hits
+            return False
+        hits.append(now)
+        _redeem_hits[ip] = hits
+        return True
+
+
+# ── public endpoint used by Hermure ──────────────────────────────────────────────────────
+@app.route("/api/app/redeem", methods=["POST"])
+def api_app_redeem():
+    """The application asks HERE (and only here). Body: { key, hwid, app_hash, machine }.
+    Order of the checks: rate limit → key format → .exe hash → key existence →
+    suspension → HWID lock → expiry. The FIRST valid redeem binds the HWID and starts
+    the duration; every later redeem re-checks the same HWID."""
+    ip = _client_ip()
+    if not _redeem_allowed(ip):
+        return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
+
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or "").strip()
+    hwid = str(data.get("hwid") or "").strip()
+    app_hash = str(data.get("app_hash") or "").strip().lower()
+    machine = _clean(data.get("machine"), 60)
+
+    if not _valid_key(key):
+        return jsonify(ok=False, error="Invalid key — check it and try again."), 400
+    if not _valid_hwid(hwid):
+        return jsonify(ok=False, error="Invalid machine identifier."), 400
+
     db = get_db()
-    stored = _ka_sellerkey(db)
+    expected = _app_hash_effective(db)
+    if not expected:
+        return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
+    if not secrets.compare_digest(app_hash, expected):
+        return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
+
+    row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return jsonify(ok=False, error="Invalid key — check it and try again."), 404
+    if row["suspended"]:
+        reason = row["susp_reason"] or ""
+        msg = "This key is suspended."
+        if reason:
+            msg += " Reason: " + reason
+        return jsonify(ok=False, error=msg), 403
+
+    now = time.time()
+    if row["hwid"] and row["hwid"] != hwid:
+        return jsonify(ok=False, error="This key is locked to another machine. Open a ticket for a HWID reset."), 403
+    if row["expires"] and now >= row["expires"]:
+        return jsonify(ok=False, error="This key has expired."), 403
+
+    if not row["hwid"]:
+        if row["first_used"] or row["expires"]:
+            # re-binding after a HWID RESET: the machine changes, the remaining
+            # time does NOT restart — the subscription keeps its original expiry
+            expires = row["expires"]
+        else:
+            # first activation: the HWID is bound NOW and the duration starts NOW
+            expires = 0.0 if row["unit"] == "lifetime" else now + _duration_seconds(row["duration"], row["unit"])
+        db.execute(
+            "UPDATE keys SET hwid = ?, usedby = ?, first_used = CASE WHEN first_used = 0 THEN ? ELSE first_used END, "
+            "last_seen = ?, last_ip = ?, expires = ? WHERE key = ?",
+            (hwid, machine or "Unknown-PC", now, now, ip, expires, key),
+        )
+    else:
+        expires = row["expires"]
+        db.execute(
+            "UPDATE keys SET last_seen = ?, last_ip = ?, usedby = CASE WHEN ? != '' THEN ? ELSE usedby END WHERE key = ?",
+            (now, ip, machine, machine, key),
+        )
+    db.commit()
+    return jsonify(ok=True, expiry=int(expires or 0), lifetime=not expires, server_time=now)
+
+
+# ── Keys page (panel) ────────────────────────────────────────────────────────────────────
+@app.route("/keys", methods=["GET"])
+@admin_required
+def keys_page():
+    db = get_db()
+    stored = _app_hash_effective(db)
+    meta = _app_hash_meta(db) if stored else {}
     return render_template(
-        "keyauth.html",
-        active="keyauth",
+        "keys.html",
+        active="keys",
         csrf=session.get("csrf", ""),
-        configured=bool(stored),
-        masked=_ka_masked(stored),
+        hash_configured=bool(stored),
+        hash_masked=_app_hash_masked(stored),
+        hash_meta_name=_clean(meta.get("name"), 80),
+        hash_meta_date=meta.get("date") or 0,
         **_ctx(),
     )
 
 
-@app.route("/api/keyauth/status")
-@login_required
-def api_keyauth_status():
-    if current_user()["role"] != "admin":
-        return jsonify(ok=False, error="administrators only"), 403
-    db = get_db()
-    stored = _ka_sellerkey(db)
-    return jsonify(ok=True, configured=bool(stored), masked=_ka_masked(stored))
-
-
-@app.route("/api/keyauth/settings", methods=["POST"])
+@app.route("/api/keys")
 @admin_required
-def api_keyauth_settings():
-    """Stores (or clears with an empty value) the KeyAuth Seller key, server-side only.
-    The key is validated against KeyAuth's own rules BEFORE anything is stored — and
-    then checked LIVE (the exact call Load uses): the panel only shows "Connected"
-    when KeyAuth actually accepted the key. This is what catches the #1 mistake: the
-    64-hex application SECRET pasted where the 32-character Seller key belongs."""
+def api_keys_list():
+    db = get_db()
+    now = time.time()
+    rows = db.execute("SELECT * FROM keys ORDER BY gendate DESC, key ASC").fetchall()
+    return jsonify(ok=True, keys=[_key_row_json(r, now) for r in rows], count=len(rows))
+
+
+@app.route("/api/keys/create", methods=["POST"])
+@admin_required
+def api_keys_create():
+    """Generates 1..100 unique keys, in the exact requested format and duration."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     data = request.get_json(silent=True) or {}
-    sellerkey = str(data.get("sellerkey") or "").strip()
+    try:
+        count = int(data.get("count"))
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="invalid count"), 400
+    if not 1 <= count <= KEY_MAX_CREATE:
+        return jsonify(ok=False, error="generate between 1 and %d keys" % KEY_MAX_CREATE), 400
+    unit = str(data.get("unit") or "day").strip().lower()
+    if unit not in KEY_UNITS:
+        return jsonify(ok=False, error="unknown duration unit"), 400
+    try:
+        duration = float(data.get("duration") or 0)
+    except (TypeError, ValueError):
+        return jsonify(ok=False, error="invalid duration"), 400
+    if unit != "lifetime" and not (0 < duration <= 1_000_000):
+        return jsonify(ok=False, error="give a duration between 1 and 1 000 000"), 400
+    note = _clean(data.get("note"), 160)
+    genby = _clean(session.get("user"), 32)
+
     db = get_db()
-    if sellerkey:
-        if len(sellerkey) == 64 and re.fullmatch(r"[0-9a-fA-F]{64}", sellerkey):
-            return jsonify(ok=False, error=(
-                "That is the application SECRET (64 hex characters), NOT the Seller key. "
-                "Copy the 32-character Seller key in the KeyAuth dashboard: your app → "
-                "App Settings → Seller (https://keyauth.cc/app/?page=app-settings#seller)."
-            )), 400
-        if len(sellerkey) != 32:
-            return jsonify(ok=False, error=(
-                "The Seller key must be EXACTLY 32 characters long. Copy it from the "
-                "KeyAuth dashboard: your app → App Settings → Seller "
-                "(https://keyauth.cc/app/?page=app-settings#seller)."
-            )), 400
-        if not re.fullmatch(r"[A-Za-z0-9_\-]+", sellerkey):
-            return jsonify(ok=False, error="this does not look like a Seller key"), 400
-        # live check: KeyAuth must answer (fetchallkeys — the same call Load uses)
-        ok, resp = _ka_get({"sellerkey": sellerkey, "type": "fetchallkeys", "format": "JSON"})
-        ka_msg = str(resp.get("message") or "")
-        unreachable = "unreachable" in ka_msg.lower() or "block" in ka_msg.lower()
-        if ok or unreachable:
-            # accepted (or KeyAuth temporarily down — the key is kept, Load will retry)
-            _kv_set(db, "keyauth_sellerkey", sellerkey)
-            db.commit()
-            n = None
-            keys = resp.get("keys")
-            if ok and isinstance(keys, (list, tuple)):
-                n = len(keys)
-            msg = ("Connected — %d license(s) found." % n) if n is not None else (ka_msg or "KeyAuth is unreachable right now — the key is saved, press Load to retry.")
-            return jsonify(ok=True, configured=True, connected=ok, masked=_ka_masked(sellerkey), message=msg)
-        # KeyAuth itself refused the key: do NOT keep a dead one, surface its exact message
-        db.execute("DELETE FROM app_kv WHERE key = 'keyauth_sellerkey'")
-        db.commit()
-        return jsonify(ok=False, error=ka_msg or "KeyAuth rejected this Seller key."), 400
-    db.execute("DELETE FROM app_kv WHERE key = 'keyauth_sellerkey'")
+    created = []
+    for _ in range(count):
+        for _retry in range(60):                        # collision retries (62^30 space: essentially never)
+            k = _gen_key()
+            try:
+                db.execute(
+                    "INSERT INTO keys(key, duration, unit, note, genby, gendate) VALUES(?, ?, ?, ?, ?, ?)",
+                    (k, duration if unit != "lifetime" else 0.0, unit, note, genby, time.time()),
+                )
+                created.append(k)
+                break
+            except sqlite3.IntegrityError:
+                continue
     db.commit()
-    # "Forget" clears the stored key — but the KEYAUTH_SELLERKEY environment variable,
-    # when set (Render), keeps providing the key: report the EFFECTIVE state.
-    effective = _ka_sellerkey(db)
-    return jsonify(ok=True, configured=bool(effective), masked=_ka_masked(effective))
+    label = KEY_UNIT_LABELS[unit]
+    if unit != "lifetime":
+        label = "%g %s%s" % (duration, label, "s" if duration > 1 else "")
+    return jsonify(ok=True, keys=created, count=len(created), duration_label=label)
 
 
-@app.route("/api/keyauth/keys")
+@app.route("/api/keys/action", methods=["POST"])
 @admin_required
-def api_keyauth_keys():
-    """All the licenses of the application (Seller API type=fetchallkeys, format=JSON)."""
-    db = get_db()
-    sellerkey = _ka_sellerkey(db)
-    if not sellerkey:
-        return jsonify(ok=False, error="no Seller key configured"), 400
-    ok, data = _ka_get({"sellerkey": sellerkey, "type": "fetchallkeys", "format": "JSON"})
-    if not ok:
-        return jsonify(ok=False, error=str(data.get("message") or "fetch failed")), 502
-    raw = data.get("keys") if isinstance(data.get("keys"), (list, tuple)) else []
-    keys = [k for k in (_ka_key_info(x) for x in raw) if k]
-    return jsonify(ok=True, keys=keys, count=len(keys))
-
-
-@app.route("/api/keyauth/action", methods=["POST"])
-@admin_required
-def api_keyauth_action():
-    """Remote actions on a license or its user: ban / unban license, ban / unban user,
-    set note, delete license, HWID reset. Type strings follow the official Seller API
-    (ban / unban / setnote / del / resetuser / banuser / unbanuser). Every call is
-    CSRF-checked and audited."""
+def api_keys_action():
+    """Remote actions on a key: suspend / resume, HWID reset, note, delete."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "")
     key = str(data.get("key") or "").strip()
-    user = str(data.get("user") or "").strip()
-    reason = _clean(data.get("reason"), 120)
     note = _clean(data.get("note"), 160)
-    if action not in KA_ACTIONS:
+    reason = _clean(data.get("reason"), 160)
+    if action not in ("suspend", "resume", "resethwid", "note", "delete"):
         return jsonify(ok=False, error="unknown action"), 400
+    if not _valid_key(key):
+        return jsonify(ok=False, error="invalid key"), 400
     db = get_db()
-    sellerkey = _ka_sellerkey(db)
-    if not sellerkey:
-        return jsonify(ok=False, error="no Seller key configured"), 400
+    row = db.execute("SELECT key, hwid, suspended FROM keys WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return jsonify(ok=False, error="key not found"), 404
 
-    params = {"sellerkey": sellerkey}
-    if action == "ban":
-        if not key:
-            return jsonify(ok=False, error="missing key"), 400
-        params.update({"type": "ban", "key": key, "reason": reason, "userToo": "true"})
-    elif action == "banuser":
-        if not user:
-            return jsonify(ok=False, error="missing user"), 400
-        params.update({"type": "banuser", "user": user, "reason": reason})
-    elif action == "unbanuser":
-        if not user:
-            return jsonify(ok=False, error="missing user"), 400
-        params.update({"type": "unbanuser", "user": user})
+    if action == "suspend":
+        db.execute("UPDATE keys SET suspended = 1, susp_reason = ? WHERE key = ?", (reason, key))
+        msg = "Key suspended — the next redeem will be refused."
+    elif action == "resume":
+        db.execute("UPDATE keys SET suspended = 0, susp_reason = '' WHERE key = ?", (key,))
+        msg = "Key resumed — it works again (HWID and remaining time untouched)."
     elif action == "resethwid":
-        if not user:
-            return jsonify(ok=False, error="missing user"), 400
-        params.update({"type": "resetuser", "user": user})
+        if not row["hwid"]:
+            return jsonify(ok=False, error="this key was never used — no HWID to reset"), 400
+        db.execute("UPDATE keys SET hwid = '', last_ip = '' WHERE key = ?", (key,))
+        msg = "HWID reset — the next redeem will bind the new machine (remaining time untouched)."
     elif action == "note":
-        if not key:
-            return jsonify(ok=False, error="missing key"), 400
-        params.update({"type": "setnote", "key": key, "note": note})
-    elif action == "unban":
-        if not key:
-            return jsonify(ok=False, error="missing key"), 400
-        params.update({"type": "unban", "key": key})
-    elif action == "delete":
-        if not key:
-            return jsonify(ok=False, error="missing key"), 400
-        params.update({"type": "del", "key": key, "userToo": "false"})
-
-    ok, resp = _ka_get(params)
-    msg = str(resp.get("message") or ("done" if ok else "failed"))
-    # audit trail (local, tiny): who did what, on which target, with what answer
-    db.execute(
-        "INSERT INTO commands(machine_id, command, params, status, result, error, requested_at, finished_at) "
-        "VALUES('keyauth', ?, ?, ?, ?, '', ?, ?)",
-        (action, _clean(json.dumps({"key": _ka_masked(key), "user": user, "reason": reason, "note": note}), 160),
-         "done" if ok else "error", _clean(msg, 200), time.time(), time.time()),
-    )
+        db.execute("UPDATE keys SET note = ? WHERE key = ?", (note, key))
+        msg = "Note updated."
+    else:  # delete
+        db.execute("DELETE FROM keys WHERE key = ?", (key,))
+        msg = "Key deleted."
     db.commit()
-    return jsonify(ok=ok, message=msg)
+    return jsonify(ok=True, message=msg)
+
+
+# ── JSON export / import (durable backup in the admin's hands) ───────────────────────────
+def _sanitize_imported_key(u):
+    """Validates one exported key entry and returns the tuple to insert, or None."""
+    if not isinstance(u, dict):
+        return None
+    key = str(u.get("key") or "").strip()
+    if not _valid_key(key):
+        return None
+    unit = str(u.get("unit") or "day").strip().lower()
+    if unit not in KEY_UNITS:
+        unit = "day"
+    try:
+        duration = float(u.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    if duration < 0 or duration > 1_000_000:
+        duration = 0.0
+    try:
+        gendate = float(u.get("gendate") or time.time())
+    except (TypeError, ValueError):
+        gendate = time.time()
+    try:
+        first_used = float(u.get("first_used") or 0)
+        last_seen = float(u.get("last_seen") or 0)
+        expires = float(u.get("expires") or 0)
+    except (TypeError, ValueError):
+        first_used = last_seen = expires = 0.0
+    hwid = _clean(u.get("hwid"), 64)
+    suspended = 1 if u.get("suspended") in (1, "1", True) else 0
+    return (
+        key, duration, unit, _clean(u.get("note"), 160), _clean(u.get("genby"), 32),
+        gendate, hwid, _clean(u.get("usedby"), 60), first_used, last_seen,
+        _clean(u.get("last_ip"), 60), expires, suspended, _clean(u.get("susp_reason"), 160),
+    )
+
+
+_INSERT_KEY = (
+    "INSERT OR REPLACE INTO keys(key, duration, unit, note, genby, gendate, hwid, usedby, "
+    "first_used, last_seen, last_ip, expires, suspended, susp_reason) "
+    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _insert_imported(db, entries):
+    added = 0
+    for u in entries[:5000]:
+        row = _sanitize_imported_key(u)
+        if row is None:
+            continue
+        db.execute(_INSERT_KEY, row)
+        added += 1
+    return added
+
+
+@app.route("/api/keys/export")
+@admin_required
+def api_keys_export():
+    """Downloads EVERY key as JSON — the backup that survives anything."""
+    db = get_db()
+    rows = db.execute("SELECT * FROM keys ORDER BY gendate ASC, key ASC").fetchall()
+    payload = {
+        "kind": "hermure-keys",
+        "exported_at": time.time(),
+        "settings": {"app_hash": _kv_get(db, "app_hash", ""), "app_hash_meta": _app_hash_meta(db)},
+        "keys": [dict(r) for r in rows],
+    }
+    stamp = time.strftime("%Y%m%d")
+    return app.response_class(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        mimetype="application/json",
+        headers={"Content-Disposition": "attachment; filename=hermure-keys-%s.json" % stamp},
+    )
+
+
+@app.route("/api/keys/import", methods=["POST"])
+@admin_required
+def api_keys_import():
+    """Manual import of an exported JSON file (merge: existing keys are replaced)."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    data = request.get_json(silent=True) or {}
+    entries = data.get("keys") if isinstance(data.get("keys"), list) else []
+    db = get_db()
+    added = _insert_imported(db, entries)
+    db.commit()
+    return jsonify(ok=True, imported=added)
+
+
+@app.route("/api/keys/restore", methods=["POST"])
+@admin_required
+def api_keys_restore():
+    """Automatic re-seed from the admin's browser snapshot after a Render restart.
+    Applied ONLY while the local table is still empty (nothing to overwrite) and
+    re-arms the .exe hash if this instance lost it."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    db = get_db()
+    if db.execute("SELECT COUNT(*) AS n FROM keys").fetchone()["n"] > 0:
+        return jsonify(ok=False, error="keys already exist — restore skipped"), 409
+    data = request.get_json(silent=True) or {}
+    entries = data.get("keys") if isinstance(data.get("keys"), list) else []
+    added = _insert_imported(db, entries)
+    settings_ok = False
+    settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    h = str(settings.get("app_hash") or "").strip().lower()
+    if HASH_RE.fullmatch(h) and not _kv_get(db, "app_hash", ""):
+        _kv_set(db, "app_hash", h)
+        meta = settings.get("app_hash_meta")
+        if isinstance(meta, dict):
+            _kv_set(db, "app_hash_meta", json.dumps(meta))
+        settings_ok = True
+    db.commit()
+    return jsonify(ok=True, keys=added, settings=settings_ok)
+
+
+# ── .exe hash settings (upload → SHA-256) ────────────────────────────────────────────────
+@app.route("/api/keys/hash", methods=["GET"])
+@admin_required
+def api_keys_hash_get():
+    db = get_db()
+    effective = _app_hash_effective(db)
+    meta = _app_hash_meta(db) if effective else {}
+    return jsonify(
+        ok=True,
+        configured=bool(effective),
+        masked=_app_hash_masked(effective),
+        full=effective,
+        from_env=bool(effective and not _kv_get(db, "app_hash", "")),
+        meta=meta,
+    )
+
+
+@app.route("/api/keys/hash", methods=["POST"])
+@admin_required
+def api_keys_hash_set():
+    """Registers the hash of the OFFICIAL Hermure .exe. Two ways: upload the file
+    (the hash is computed HERE, streamed, the file is never written to disk) or paste
+    a 64-hex SHA-256 computed elsewhere. From then on, ONLY an application that
+    presents this exact hash can redeem a key — a modified/fake build is refused."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    db = get_db()
+    if request.files.get("file") is not None:
+        f = request.files["file"]
+        digest = _app_hash()
+        size = 0
+        while True:
+            chunk = f.stream.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > KEY_UPLOAD_MAX:
+                return jsonify(ok=False, error="file too large (256 MB max)"), 400
+            digest.update(chunk)
+        if size == 0:
+            return jsonify(ok=False, error="empty file"), 400
+        h = digest.hexdigest()
+        meta = {"name": _clean(f.filename, 80) or "Hermure.exe", "size": size, "date": time.time()}
+    else:
+        data = request.get_json(silent=True) or {}
+        h = str(data.get("hash") or "").strip().lower()
+        if not HASH_RE.fullmatch(h):
+            return jsonify(ok=False, error="give a valid SHA-256 hash (64 hexadecimal characters) or upload the .exe"), 400
+        meta = {"name": "(pasted)", "size": 0, "date": time.time()}
+    _kv_set(db, "app_hash", h)
+    _kv_set(db, "app_hash_meta", json.dumps(meta))
+    db.commit()
+    return jsonify(ok=True, configured=True, masked=_app_hash_masked(h), full=h, meta=meta)
+
+
+@app.route("/api/keys/hash", methods=["DELETE"])
+@admin_required
+def api_keys_hash_clear():
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    db = get_db()
+    db.execute("DELETE FROM app_kv WHERE key IN ('app_hash', 'app_hash_meta')")
+    db.commit()
+    effective = _app_hash_effective(db)
+    return jsonify(ok=True, configured=bool(effective), masked=_app_hash_masked(effective))
 
 
 # ------------------------------------------------------------------ startup

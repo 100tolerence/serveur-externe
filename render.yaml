@@ -17,7 +17,7 @@ services:
         value: admin
       - key: ADMIN_PASSWORD
         sync: false           # Render will ask you the value at deploy time
-      - key: KEYAUTH_SELLERKEY
-        sync: false           # Seller API key (keyauth.cc dashboard → Seller) — survives restarts
+      - key: HERMURE_APP_HASH
+        sync: false           # SHA-256 of the official Hermure.exe — the anti-forgery lock, survives restarts
       - key: SENTINEL_ONLINE_THRESHOLD
         value: "30"

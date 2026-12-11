@@ -1,0 +1,193 @@
+{% extends "layout.html" %}
+{% block title %}Keys — Sentinel{% endblock %}
+{% block heading %}Keys{% endblock %}
+{% block subheading %}Your own license system — generate keys, bind HWID, suspend, reset, export. No external service.{% endblock %}
+
+{% block content %}
+
+<section class="card ka-conn" id="hk-hash" data-configured="{{ '1' if hash_configured else '0' }}" data-masked="{{ hash_masked }}" data-csrf="{{ csrf }}">
+  <div class="ka-conn-main">
+    <span class="kpi-label"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg> Application protection (.exe hash)</span>
+    <p class="ka-conn-state" id="hk-state">
+      {% if hash_configured %}
+      <i class="dot dot-ok"></i> Protected — only the official .exe (<code>{{ hash_masked }}</code>) can redeem keys.
+      {% else %}
+      <i class="dot dot-bad"></i> No hash registered — keys CANNOT be redeemed until you upload the Hermure .exe below.
+      {% endif %}
+    </p>
+  </div>
+  <div class="ka-conn-form">
+    <label class="btn btn-primary hk-upload" for="hk-file">
+      <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Upload the .exe
+      <input type="file" id="hk-file" accept=".exe,application/octet-stream" hidden>
+    </label>
+    <input type="text" id="hk-paste" placeholder="…or paste a SHA-256 (64 hex characters)" autocomplete="off" spellcheck="false">
+    <button type="button" class="btn" id="hk-paste-save">Save hash</button>
+    <button type="button" class="btn btn-danger-solid {{ '' if hash_configured else 'hidden' }}" id="hk-clear">Forget</button>
+  </div>
+  <p class="ka-conn-hint">The hash is computed HERE from the file you upload (the .exe is never stored). Every redeem sends the hash of its own .exe: only a perfect match passes — a modified or faked Hermure is refused. A pasted hash works too (certutil -hashfile Hermure.exe SHA256).</p>
+</section>
+
+<section class="toolbar">
+  <button type="button" class="btn btn-primary" id="hk-generate">
+    <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Generate keys
+  </button>
+  <button type="button" class="btn" id="hk-export">
+    <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> Export JSON
+  </button>
+  <button type="button" class="btn" id="hk-import">
+    <svg class="ic" aria-hidden="true"><use href="#i-globe"/></svg> Import JSON
+  </button>
+  <input type="file" id="hk-import-file" accept=".json,application/json" hidden>
+  <label class="search">
+    <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+    <input type="search" id="hk-search" placeholder="Search by key, HWID, user or note" autocomplete="off">
+  </label>
+  <div class="seg" id="hk-chips" role="group" aria-label="Filter by status">
+    <button type="button" class="seg-btn active" data-f="all">All <span id="hk-c-all">0</span></button>
+    <button type="button" class="seg-btn" data-f="active">Active <span id="hk-c-active">0</span></button>
+    <button type="button" class="seg-btn" data-f="unused">Unused <span id="hk-c-unused">0</span></button>
+    <button type="button" class="seg-btn" data-f="expired">Expired <span id="hk-c-expired">0</span></button>
+    <button type="button" class="seg-btn" data-f="suspended">Suspended <span id="hk-c-suspended">0</span></button>
+  </div>
+  <div class="sync" id="hk-refresh" role="button" tabindex="0">
+    <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>
+    <span id="hk-refresh-txt">Load</span>
+  </div>
+</section>
+
+<div id="hk-error" class="notice notice-bad hidden" role="alert">
+  <svg class="ic" aria-hidden="true"><use href="#i-alert"/></svg>
+  <span id="hk-error-txt">—</span>
+</div>
+
+<section class="card table-card" id="hk-card">
+  <div class="table-wrap">
+    <table class="table ka-table" id="hk-table" data-csrf="{{ csrf }}">
+      <thead>
+        <tr>
+          <th>Key</th>
+          <th>Duration</th>
+          <th>Created</th>
+          <th>Status</th>
+          <th>Expires</th>
+          <th>HWID</th>
+          <th>Used by</th>
+          <th>Last seen</th>
+          <th>Note</th>
+          <th class="th-actions"><span class="sr">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody id="hk-rows"></tbody>
+    </table>
+  </div>
+  <div id="hk-nores" class="table-empty hidden">No key matches this search.</div>
+</section>
+
+<div id="hk-empty" class="empty hidden">
+  <svg class="ic ic-xl" aria-hidden="true"><use href="#i-key"/></svg>
+  <p class="empty-title">No key yet</p>
+  <p class="empty-text">Press Generate keys, pick a duration (minutes, hours, days, months, years or Lifetime) and share the keys. Keys live on THIS server and survive restarts.</p>
+</div>
+
+<!-- generate modal -->
+<div id="hk-modal-gen" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hk-gen-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="hk-gen-title">Generate keys</h3>
+      <button type="button" class="icon-btn" id="hk-gen-close" aria-label="Close">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="hk-gen-grid">
+        <label class="ka-field">
+          <span>How many (1–100)</span>
+          <input type="number" id="hk-gen-count" min="1" max="100" value="1">
+        </label>
+        <label class="ka-field">
+          <span>Duration</span>
+          <input type="number" id="hk-gen-duration" min="1" value="1">
+        </label>
+        <label class="ka-field">
+          <span>Unit</span>
+          <select id="hk-gen-unit">
+            <option value="min">Minute(s)</option>
+            <option value="hour">Hour(s)</option>
+            <option value="day" selected>Day(s)</option>
+            <option value="month">Month(s)</option>
+            <option value="year">Year(s)</option>
+            <option value="lifetime">Lifetime</option>
+          </select>
+        </label>
+        <label class="ka-field hk-gen-note">
+          <span>Note (optional)</span>
+          <input type="text" id="hk-gen-note" maxlength="160" placeholder="who / what this batch is for">
+        </label>
+      </div>
+      <p class="hk-gen-hint">The duration starts when the key is FIRST used on a PC — an unshared key never ages.</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="hk-gen-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="hk-gen-ok">Generate</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- created keys modal -->
+<div id="hk-modal-created" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="hk-created-title">Keys created</h3>
+      <button type="button" class="icon-btn" id="hk-created-close" aria-label="Close">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="confirm-msg" id="hk-created-msg">—</p>
+      <div class="hk-created-list" id="hk-created-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="hk-created-copy">
+          <svg class="ic" aria-hidden="true"><use href="#i-copy"/></svg> Copy all
+        </button>
+        <button type="button" class="btn btn-primary" id="hk-created-done">Done</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- action confirm modal -->
+<div id="hk-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hk-modal-title">
+  <div class="modal modal-confirm">
+    <div class="modal-head">
+      <h3 id="hk-modal-title">Action</h3>
+      <button type="button" class="icon-btn" id="hk-modal-close" aria-label="Close">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="modal-body confirm-body">
+      <p class="confirm-msg" id="hk-modal-msg">—</p>
+      <div class="ka-modal-fields hidden" id="hk-modal-fields">
+        <label class="ka-field hidden" id="hk-field-reason">
+          <span>Reason (shown to the user on redeem)</span>
+          <input type="text" id="hk-in-reason" maxlength="160" autocomplete="off">
+        </label>
+        <label class="ka-field hidden" id="hk-field-note">
+          <span>Note</span>
+          <input type="text" id="hk-in-note" maxlength="160" autocomplete="off">
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="hk-modal-cancel">Cancel</button>
+        <button type="button" class="btn btn-danger-solid" id="hk-modal-ok">Confirm</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="hk-toast" class="ka-toast hidden" role="status"></div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='keys.js') }}"></script>
+{% endblock %}

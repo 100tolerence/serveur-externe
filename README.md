@@ -1,7 +1,9 @@
-# Sentinel — PC supervision panel
+# Sentinel — PC supervision panel + Hermure license server
 
 Flask server + web panel (dark UI) deployed on Render, with a small client
-agent that runs on each supervised Windows PC.
+agent that runs on each supervised Windows PC. It also runs the WHOLE license
+system of Hermure — keys are generated here, checked here, nothing depends on
+an external licensing service.
 
 ## Deploy the server (Render, free plan)
 
@@ -18,39 +20,43 @@ agent that runs on each supervised Windows PC.
 | `ADMIN_USERNAME` | recommended | Administrator login name (default `admin`). |
 | `ADMIN_PASSWORD` | **yes** | Administrator password — creates the admin account at first start. |
 | `SECRET_KEY` | recommended | Flask session signing key. `render.yaml` auto-generates one; setting it yourself keeps sessions valid across restarts. |
-| `KEYAUTH_SELLERKEY` | **yes (KeyAuth page)** | The **Seller key — exactly 32 characters** (KeyAuth dashboard → your app → App Settings → Seller). **NOT the application secret** (64 hex characters): pasting the secret is the #1 reason no license shows up. Set here, it survives Render restarts (the free plan wipes the SQLite disk): the panel reconnects to the Seller API on its own after every restart. No version / no other KeyAuth constant is needed on the website. |
+| `HERMURE_APP_HASH` | recommended | SHA-256 (64 hex characters) of the official Hermure .exe. Set here, it survives Render restarts (the free plan wipes the SQLite disk) even before anyone opens the panel. You can also register the hash from the Keys page by uploading the .exe — same effect. |
 | `PYTHON_VERSION` | no | Pinned by `render.yaml` (`3.12.8`). |
 | `SENTINEL_ONLINE_THRESHOLD` | no | Seconds without heartbeat before a PC shows offline (default `30`). |
 
 After changing environment variables on Render, **save and redeploy** so the
 new values are applied.
 
-## KeyAuth page (admin)
+## Keys page (admin) — the license system of Hermure
 
-The **KeyAuth** category manages the licenses of the application
-(keyauth.cc). The panel talks to the **Seller API** (`keyauth.win/api/seller/`,
-with `keyauth.cc` as fallback) — keyauth.cc's main website is behind a
-Cloudflare browser challenge that blocks server-side clients, so the panel
-routes every call through the working API host.
+No KeyAuth, no Seller API, no external service: the keys live in this server's
+SQLite and the application talks to THIS server.
 
-The Seller key comes either from the `KEYAUTH_SELLERKEY` environment variable
-(recommended on Render) or pasted once in the page header (stored server-side
-in the local SQLite, never sent back to the browser). Every call to the Seller
-API is proxied by the server (`/api/keyauth/*`), CSRF-checked, admin-only.
+- **Generate keys** — 1 to 100 keys at once, format
+  `HERMURE-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX` (digits, lower/upper letters,
+  all unique), with a duration in **minutes, hours, days, months, years or
+  Lifetime** and an optional note. The duration **starts when the key is first
+  used** on a PC — an unused key never ages.
+- **Application protection** — upload the official `Hermure.exe` (or paste its
+  SHA-256): the hash is computed server-side and remembered. Every redeem sends
+  the hash of the redeemer's own .exe; ONLY a perfect match passes, so a
+  modified or faked build cannot activate anything.
+- **Per key**: Copy, Note, **Suspend / Resume** (immediate, HWID and remaining
+  time kept), **HWID reset** (unbind the PC; the next redeem binds the new one),
+  **Delete**.
+- **Export JSON** — download every key as a JSON backup;
+  **Import JSON** — merge an exported file back.
+- **Persistence** — keys survive restarts three ways: SQLite on disk, the
+  admin's browser snapshot that re-seeds automatically after a Render restart,
+  and the JSON export/import.
 
-The table shows every license with its **duration**, who **generated** it and
-when, its **status** (Used / Unused / Banned), **who uses it**, its **note**
-and its **level** — with the remote actions per row:
+## Application endpoints (used by Hermure)
 
-- **Note** — set the note attached to the license;
-- **Ban / Unban** — ban (and unban) the license, the user is banned with it;
-- **HWID** — reset the HWID of the user behind the license (Seller API `resetuser`);
-- **Ban user / Unban** — ban or unban the user;
-- **Delete** — remove the license permanently.
-
-Every action uses the exact Seller API type strings (`ban`, `unban`, `setnote`,
-`del`, `resetuser`, `banuser`, `unbanuser`) and is written to a local audit
-trail in the database.
+- `POST /api/app/redeem` — body `{ key, hwid, app_hash, machine }`.
+  Checks in order: rate limit (30/min/IP) → key format → .exe hash → key
+  existence → suspension → HWID lock → expiry. The first valid redeem binds the
+  HWID and starts the duration; the answer carries `expiry` (unix seconds,
+  `0` = lifetime).
 
 ## Run the client on a supervised PC
 
@@ -71,7 +77,7 @@ python client.py
 ## Roles and permissions
 
 - **Administrator**: full access (accounts, machine deletion, all categories,
-  process control, "Forget" buttons, **KeyAuth**).
+  process control, "Forget" buttons, **Keys**).
 - **Viewer**: sees the machine list and can open a PC, but every category is
   locked by default. From the **Users** page an admin can grant, per viewer:
   - `System` — PC name, Windows key, CPU, GPU, storage;
@@ -86,20 +92,23 @@ Strict response headers on every page: `Content-Security-Policy`
 (no inline JavaScript anywhere), `X-Frame-Options: DENY`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
 `Cache-Control: no-store` on API answers. Login is rate-limited per IP
-(6 tries then a 60 s lock) and sessions are CSRF-protected.
+(6 tries then a 60 s lock), the redeem endpoint is rate-limited too, and
+sessions are CSRF-protected.
 
 ## Memory across restarts (important)
 
 Render's **free plan wipes the disk on every restart**: the SQLite database
-(accounts, machines, collected results) is reset. Sentinel therefore keeps a
-snapshot in the **browser's localStorage**:
+(accounts, machines, keys, collected results) is reset. Sentinel therefore
+keeps a snapshot in the **browser's localStorage**:
 
-- every known PC stays displayed (offline PCs included), even after a server
+- every known PC and every generated key stays available, even after a server
   restart or a database wipe;
 - when an administrator opens the panel and the server database is empty
   (fresh restart), the panel **automatically re-uploads** the snapshot:
-  accounts + remembered machines are restored in a few seconds, with no
-  external service and no paid plan.
+  accounts, machines AND keys are restored in a few seconds, with no external
+  service and no paid plan. The .exe hash comes back the same way (or from the
+  `HERMURE_APP_HASH` environment variable, which works even before anyone
+  opens the panel).
 
 Limits to be aware of:
 
@@ -107,8 +116,8 @@ Limits to be aware of:
   to open the panel at least once after each restart;
 - a brand-new browser/device will only see machines once they send a
   heartbeat again (or once the admin's panel visit has restored the snapshot);
-- collected category results (System / Network / Processes) are not restored:
-  just click **Collect** again.
+- for keys, the JSON **Export** is the bulletproof backup: import it anywhere,
+  anytime.
 
 ## Local test
 
