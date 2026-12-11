@@ -1,5 +1,5 @@
 /* Sentinel — KeyAuth page: licenses table (fetch via the server proxy), search,
-   status filters and the remote actions (ban, edit note/duration, delete, HWID
+   status filters and the remote actions (ban/unban, edit note, delete, HWID
    reset, user ban/unban). The Seller key never leaves the server: every call is
    CSRF-checked and proxied by /api/keyauth/*. */
 (function () {
@@ -53,13 +53,22 @@
     if (r.ok) {
       input.value = '';
       elConn.dataset.configured = r.configured ? '1' : '0';
-      elState.innerHTML = '<i class="dot dot-ok"></i> Connected — Seller key <code></code>';
+      if (r.connected === false) {
+        // the key was saved but KeyAuth did not confirm it (server unreachable right now)
+        elState.innerHTML = '<i class="dot dot-bad"></i> Saved — KeyAuth did not confirm yet: <code></code>';
+        toast(r.message || 'KeyAuth is unreachable right now — the key is saved, press Load to retry.', false);
+      } else {
+        elState.innerHTML = '<i class="dot dot-ok"></i> Connected — Seller key <code></code>';
+        toast(r.message || 'Seller key saved — licenses are ready to load.', true);
+      }
       var code = elState.querySelector('code');
       if (code) code.textContent = r.masked || '';
-      toast('Seller key saved — licenses are ready to load.', true);
       load();
     } else {
+      // the server surfaces KeyAuth's own refusal (secret pasted instead of the Seller
+      // key, wrong length…): the toast shows it verbatim, nothing is stored
       toast(r.error || 'Save failed.', false);
+      showError(r.error || 'Save failed.');
     }
   });
 
@@ -155,6 +164,15 @@
     return '—';
   }
 
+  /* a unix timestamp (10 digits) is shown as a real date; anything else as-is */
+  function whenOf(v) {
+    var s = (v || '').trim();
+    if (!s) return '';
+    var n = Number(s);
+    if (isFinite(n) && n > 1000000000 && n < 4000000000) return fmtDate.format(new Date(n * 1000));
+    return esc(s);
+  }
+
   function matches(k) {
     if (filter === 'used' && !k.used) return false;
     if (filter === 'unused' && k.used) return false;
@@ -186,15 +204,15 @@
         '<td class="num ka-key" title="' + esc(k.key) + '">' + esc(k.key) + '</td>' +
         '<td>' + durationOf(k) + '</td>' +
         '<td>' + (k.genby ? esc(k.genby) : '<span class="muted">—</span>') + '</td>' +
-        '<td>' + (k.gendate ? esc(k.gendate) : '<span class="muted">—</span>') + '</td>' +
+        '<td>' + (k.gendate ? whenOf(k.gendate) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + status + '</td>' +
         '<td>' + (k.usedby ? esc(k.usedby) : '<span class="muted">—</span>') + '</td>' +
         '<td class="ka-note" title="' + esc(k.note) + '">' + (k.note ? esc(k.note) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + (k.level ? esc(k.level) : '<span class="muted">—</span>') + '</td>' +
         '<td class="th-actions ka-actions">' +
           '<button type="button" class="btn-mini" data-act="note">Note</button>' +
-          '<button type="button" class="btn-mini" data-act="edit">Edit</button>' +
           '<button type="button" class="btn-mini is-bad" data-act="ban">Ban</button>' +
+          '<button type="button" class="btn-mini" data-act="unban">Unban</button>' +
           '<button type="button" class="btn-mini is-warn" data-act="resethwid">HWID</button>' +
           '<button type="button" class="btn-mini is-warn" data-act="banuser">Ban user</button>' +
           '<button type="button" class="btn-mini" data-act="unbanuser">Unban</button>' +
@@ -231,16 +249,15 @@
   var mFields = document.getElementById('ka-modal-fields');
   var fReason = document.getElementById('ka-field-reason');
   var fNote = document.getElementById('ka-field-note');
-  var fDays = document.getElementById('ka-field-days');
   var pending = null;
 
   var LABELS = {
     ban: ['Ban license', 'Ban this license (and its user)?'],
+    unban: ['Unban license', 'Remove the ban from this license?'],
     banuser: ['Ban user', 'Ban this user?'],
     unbanuser: ['Unban user', 'Remove the ban from this user?'],
     resethwid: ['Reset HWID', 'Reset the HWID bound to this user? They will be able to log in on a new machine.'],
     note: ['Set note', 'Set the note attached to this license.'],
-    edit: ['Edit duration', 'Change the duration of this license (days).'],
     delete: ['Delete license', 'Delete this license permanently? This cannot be undone.']
   };
 
@@ -251,15 +268,12 @@
     mMsg.textContent = key ? L[1] + ' (' + key + ')' : L[1];
     fReason.classList.toggle('hidden', act !== 'ban' && act !== 'banuser');
     fNote.classList.toggle('hidden', act !== 'note');
-    fDays.classList.toggle('hidden', act !== 'edit');
-    mFields.classList.toggle('hidden', act === 'banuser' || act === 'unbanuser' || act === 'resethwid' || act === 'delete');
+    mFields.classList.toggle('hidden', act === 'unban' || act === 'banuser' || act === 'unbanuser' || act === 'resethwid' || act === 'delete');
     document.getElementById('ka-in-reason').value = '';
     document.getElementById('ka-in-note').value = '';
-    document.getElementById('ka-in-days').value = '30';
     modal.classList.remove('hidden');
     setTimeout(function () {
       (act === 'note' ? document.getElementById('ka-in-note') :
-       act === 'edit' ? document.getElementById('ka-in-days') :
        fReason.classList.contains('hidden') ? mOk : document.getElementById('ka-in-reason')).focus();
     }, 30);
   }
@@ -277,8 +291,7 @@
       key: pending.key,
       user: pending.user,
       reason: document.getElementById('ka-in-reason').value,
-      note: document.getElementById('ka-in-note').value,
-      days: Number(document.getElementById('ka-in-days').value || 0)
+      note: document.getElementById('ka-in-note').value
     };
     var r = await api('/api/keyauth/action', body);
     closeModal();

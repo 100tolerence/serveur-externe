@@ -475,6 +475,7 @@ select { appearance: none; padding-right: 30px;
 .ka-conn-form input[type="password"] {
   width: 320px; max-width: 60vw;
 }
+.ka-conn-hint { flex: 1 1 100%; margin: 4px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
 .ka-table td { vertical-align: middle; }
 .ka-key { max-width: 210px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ka-note { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -17,12 +17,13 @@
     </p>
   </div>
   <div class="ka-conn-form">
-    <input type="password" id="ka-sellerkey" placeholder="Seller key (keyauth.cc dashboard)" autocomplete="off" spellcheck="false">
+    <input type="password" id="ka-sellerkey" placeholder="Seller key — 32 characters (App Settings → Seller)" autocomplete="off" spellcheck="false">
     <button type="button" class="btn btn-primary" id="ka-save">Save</button>
     {% if configured %}
     <button type="button" class="btn btn-danger-solid" id="ka-clear">Forget</button>
     {% endif %}
   </div>
+  <p class="ka-conn-hint">The Seller key is NOT the application secret — it is the 32-character key shown in the KeyAuth dashboard under your app → App Settings → Seller (keyauth.cc/app/?page=app-settings#seller). Save validates it live against KeyAuth.</p>
 </section>
 
 <section class="toolbar">
@@ -93,10 +94,6 @@
         <label class="ka-field hidden" id="ka-field-note">
           <span>Note</span>
           <input type="text" id="ka-in-note" maxlength="160" autocomplete="off">
-        </label>
-        <label class="ka-field hidden" id="ka-field-days">
-          <span>Duration (days)</span>
-          <input type="number" id="ka-in-days" min="0" max="9999" value="30">
         </label>
       </div>
       <div class="modal-actions">

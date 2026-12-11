@@ -18,7 +18,7 @@ agent that runs on each supervised Windows PC.
 | `ADMIN_USERNAME` | recommended | Administrator login name (default `admin`). |
 | `ADMIN_PASSWORD` | **yes** | Administrator password — creates the admin account at first start. |
 | `SECRET_KEY` | recommended | Flask session signing key. `render.yaml` auto-generates one; setting it yourself keeps sessions valid across restarts. |
-| `KEYAUTH_SELLERKEY` | **yes (KeyAuth page)** | Your Seller API key (keyauth.cc dashboard → Seller → Settings → Seller Key). **This is the key that makes the KeyAuth page load the licenses.** Set here, it survives Render restarts (the free plan wipes the SQLite disk): the panel reconnects to the Seller API on its own after every restart. |
+| `KEYAUTH_SELLERKEY` | **yes (KeyAuth page)** | The **Seller key — exactly 32 characters** (KeyAuth dashboard → your app → App Settings → Seller). **NOT the application secret** (64 hex characters): pasting the secret is the #1 reason no license shows up. Set here, it survives Render restarts (the free plan wipes the SQLite disk): the panel reconnects to the Seller API on its own after every restart. No version / no other KeyAuth constant is needed on the website. |
 | `PYTHON_VERSION` | no | Pinned by `render.yaml` (`3.12.8`). |
 | `SENTINEL_ONLINE_THRESHOLD` | no | Seconds without heartbeat before a PC shows offline (default `30`). |
 
@@ -43,13 +43,14 @@ when, its **status** (Used / Unused / Banned), **who uses it**, its **note**
 and its **level** — with the remote actions per row:
 
 - **Note** — set the note attached to the license;
-- **Edit** — change the duration (days);
-- **Ban** — ban the license and its user (reason optional);
-- **HWID** — reset the HWID of the user behind the license;
+- **Ban / Unban** — ban (and unban) the license, the user is banned with it;
+- **HWID** — reset the HWID of the user behind the license (Seller API `resetuser`);
 - **Ban user / Unban** — ban or unban the user;
 - **Delete** — remove the license permanently.
 
-Every action is written to a local audit trail in the database.
+Every action uses the exact Seller API type strings (`ban`, `unban`, `setnote`,
+`del`, `resetuser`, `banuser`, `unbanuser`) and is written to a local audit
+trail in the database.
 
 ## Run the client on a supervised PC
 
