@@ -52,7 +52,7 @@
     var r = await api('/api/keyauth/settings', { sellerkey: key });
     if (r.ok) {
       input.value = '';
-      elConn.dataset.configured = '1';
+      elConn.dataset.configured = r.configured ? '1' : '0';
       elState.innerHTML = '<i class="dot dot-ok"></i> Connected — Seller key <code></code>';
       var code = elState.querySelector('code');
       if (code) code.textContent = r.masked || '';
@@ -71,9 +71,18 @@
           if (!ok) return;
           var r = await api('/api/keyauth/settings', { sellerkey: '' });
           if (r.ok) {
-            elConn.dataset.configured = '0';
-            elState.innerHTML = '<i class="dot dot-bad"></i> No Seller key configured — paste it below to load the licenses.';
-            rows = []; render();
+            // l'état AFFICHÉ suit l'état EFFECTIF renvoyé par le serveur (une clé
+            // KEYAUTH_SELLERKEY définie dans Render continue de fournir la connexion)
+            elConn.dataset.configured = r.configured ? '1' : '0';
+            if (r.configured) {
+              elState.innerHTML = '<i class="dot dot-ok"></i> Connected — Seller key <code></code> (from the KEYAUTH_SELLERKEY environment variable)';
+              var c2 = elState.querySelector('code');
+              if (c2) c2.textContent = r.masked || '';
+            } else {
+              elState.innerHTML = '<i class="dot dot-bad"></i> No Seller key configured — paste it below to load the licenses.';
+            }
+            rows = [];
+            render();
             toast('Seller key forgotten.', true);
           } else {
             toast(r.error || 'Failed.', false);
@@ -101,7 +110,17 @@
 
   async function load() {
     hideError();
-    if (elConn.dataset.configured !== '1') { rows = []; render(); return; }
+    // pas de Seller key : le bouton Load RÉPOND quand même — message clair + champ prêt
+    // (avant, il restait muet et l'utilisateur croyait un bouton cassé)
+    if (elConn.dataset.configured !== '1') {
+      rows = [];
+      render();
+      showError('No Seller key configured — paste it above (KeyAuth dashboard → Seller → Seller Key), press Save, then Load again.');
+      toast('Save the Seller key first — then press Load.', false);
+      var inp = document.getElementById('ka-sellerkey');
+      if (inp) inp.focus();
+      return;
+    }
     elRefreshTxt.textContent = 'Loading…';
     var r = await api('/api/keyauth/keys');
     elRefreshTxt.textContent = 'Load';
@@ -113,6 +132,7 @@
     }
     rows = r.keys || [];
     render();
+    if (!rows.length) toast('Connected — no license returned by KeyAuth yet.', true);
   }
 
   elRefresh.addEventListener('click', load);
