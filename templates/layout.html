@@ -12,6 +12,7 @@
     <nav class="nav" aria-label="Main navigation">
       <a href="/" class="nav-item {% if active == 'machines' %}active{% endif %}">{{ ic('monitor') }}<span>Machines</span></a>
       {% if role == 'admin' %}
+      <a href="/keyauth" class="nav-item {% if active == 'keyauth' %}active{% endif %}">{{ ic('key') }}<span>KeyAuth</span></a>
       <a href="/users" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
       {% endif %}
     </nav>
@@ -40,14 +41,4 @@
 </div>
 
 <script src="{{ url_for('static', filename='common.js') }}"></script>
-<script>
-  (function () {
-    var el = document.getElementById('clock');
-    if (!el) return;
-    var fmt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    function tick() { el.textContent = fmt.format(new Date()); }
-    tick();
-    setInterval(tick, 1000);
-  })();
-</script>
 {% endblock %}

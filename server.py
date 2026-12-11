@@ -124,6 +124,12 @@ SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS app_kv (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_commands_machine ON commands(machine_id, command, id)
     """,
 )
@@ -1054,6 +1060,234 @@ def bad_request(e):
     if request.path.startswith("/api/"):
         return jsonify(ok=False, error=msg), 400
     return render_template("error.html", code=400, message=msg, **_ctx()), 400
+
+
+# ------------------------------------------------------------------ hardening headers
+@app.after_request
+def _security_headers(resp):
+    """Ultra-secure panel: nosniff, no framing, no referrer leak, strict CSP and
+    no caching of authenticated pages (the whole panel stays behind the login)."""
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
+
+
+# ------------------------------------------------------------------ KeyAuth (Seller API)
+# The KeyAuth category of the panel: every LICENSE of the application, with its duration,
+# who generated it, whether it is used / by whom, its note — and the remote actions
+# (ban, edit, delete, HWID reset). The panel PROXIES the KeyAuth Seller API
+# (https://keyauth.win/api/seller/) server-side: the seller key never reaches the
+# browser (it is stored in the local SQLite, read only by the admin endpoints).
+KA_API = "https://keyauth.win/api/seller/"
+KA_FALLBACK_API = "https://api.keyauth.cc/v1/seller/"
+KA_TIMEOUT = 15
+KA_ACTIONS = ("ban", "banuser", "unbanuser", "resethwid", "note", "edit", "delete")
+
+
+def _kv_get(db, key, default=""):
+    row = db.execute("SELECT value FROM app_kv WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def _kv_set(db, key, value):
+    db.execute(
+        "INSERT INTO app_kv(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def _ka_masked(key):
+    if not key:
+        return ""
+    if len(key) <= 12:
+        return key[:4] + "…"
+    return key[:6] + "…" + key[-4:]
+
+
+def _ka_get(params):
+    """GET on the KeyAuth Seller API (primary host, then the legacy mirror).
+    Returns (ok, data_or_message)."""
+    import urllib.parse
+    import urllib.request
+
+    qs = urllib.parse.urlencode(params)
+    last = "KeyAuth unreachable"
+    for base in (KA_API, KA_FALLBACK_API):
+        req = urllib.request.Request(
+            base + "?" + qs, headers={"User-Agent": "Sentinel-Panel/2.0", "Accept": "application/json"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=KA_TIMEOUT) as resp:
+                body = resp.read(2_000_000)
+            data = json.loads(body.decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            last = "KeyAuth unreachable (%s)." % exc.__class__.__name__
+            continue
+        if not isinstance(data, dict):
+            last = "Unexpected answer from KeyAuth."
+            continue
+        return bool(data.get("success")), data
+    return False, {"message": last}
+
+
+def _ka_key_info(raw):
+    """Normalizes one license row of the Seller API across field-name variants."""
+    if not isinstance(raw, dict):
+        return None
+    used = str(raw.get("status") or "").lower()
+    return {
+        "key": str(raw.get("key") or ""),
+        "expiry": str(raw.get("expiry") or raw.get("duration") or ""),
+        "genby": str(raw.get("genby") or raw.get("genkey") or ""),
+        "gendate": str(raw.get("gendate") or ""),
+        "status": str(raw.get("status") or ""),
+        "used": "used" in used or bool(raw.get("usedby_by")) or bool(raw.get("used_by")),
+        "usedby": str(raw.get("usedby_by") or raw.get("used_by") or raw.get("usedby") or ""),
+        "note": str(raw.get("note") or ""),
+        "level": str(raw.get("level") or ""),
+        "banned": bool(raw.get("banned")) or "ban" in used,
+    }
+
+
+@app.route("/keyauth", methods=["GET"])
+@admin_required
+def keyauth_page():
+    db = get_db()
+    stored = _kv_get(db, "keyauth_sellerkey")
+    return render_template(
+        "keyauth.html",
+        active="keyauth",
+        csrf=session.get("csrf", ""),
+        configured=bool(stored),
+        masked=_ka_masked(stored),
+        **_ctx(),
+    )
+
+
+@app.route("/api/keyauth/status")
+@login_required
+def api_keyauth_status():
+    if current_user()["role"] != "admin":
+        return jsonify(ok=False, error="administrators only"), 403
+    db = get_db()
+    stored = _kv_get(db, "keyauth_sellerkey")
+    return jsonify(ok=True, configured=bool(stored), masked=_ka_masked(stored))
+
+
+@app.route("/api/keyauth/settings", methods=["POST"])
+@admin_required
+def api_keyauth_settings():
+    """Stores (or clears with an empty value) the KeyAuth Seller key, server-side only."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    data = request.get_json(silent=True) or {}
+    sellerkey = str(data.get("sellerkey") or "").strip()
+    db = get_db()
+    if sellerkey:
+        if len(sellerkey) > 128 or not re.fullmatch(r"[A-Za-z0-9_\-]+", sellerkey):
+            return jsonify(ok=False, error="this does not look like a Seller key"), 400
+        _kv_set(db, "keyauth_sellerkey", sellerkey)
+        db.commit()
+        return jsonify(ok=True, configured=True, masked=_ka_masked(sellerkey))
+    db.execute("DELETE FROM app_kv WHERE key = 'keyauth_sellerkey'")
+    db.commit()
+    return jsonify(ok=True, configured=False, masked="")
+
+
+@app.route("/api/keyauth/keys")
+@admin_required
+def api_keyauth_keys():
+    """All the licenses of the application (Seller API type=fetchallkeys)."""
+    db = get_db()
+    sellerkey = _kv_get(db, "keyauth_sellerkey")
+    if not sellerkey:
+        return jsonify(ok=False, error="no Seller key configured"), 400
+    ok, data = _ka_get({"sellerkey": sellerkey, "type": "fetchallkeys", "format": "1"})
+    if not ok:
+        return jsonify(ok=False, error=str(data.get("message") or "fetch failed")), 502
+    raw = data.get("keys") if isinstance(data.get("keys"), list) else []
+    keys = [k for k in (_ka_key_info(x) for x in raw) if k]
+    return jsonify(ok=True, keys=keys, count=len(keys))
+
+
+@app.route("/api/keyauth/action", methods=["POST"])
+@admin_required
+def api_keyauth_action():
+    """Remote actions on a license or its user: ban, edit (note / duration), delete,
+    HWID reset, user ban / unban. Every call is CSRF-checked and audited."""
+    if not _csrf_ok():
+        return jsonify(ok=False, error="invalid CSRF token"), 400
+    data = request.get_json(silent=True) or {}
+    action = str(data.get("action") or "")
+    key = str(data.get("key") or "").strip()
+    user = str(data.get("user") or "").strip()
+    reason = _clean(data.get("reason"), 120)
+    note = _clean(data.get("note"), 160)
+    days = data.get("days")
+    if action not in KA_ACTIONS:
+        return jsonify(ok=False, error="unknown action"), 400
+    db = get_db()
+    sellerkey = _kv_get(db, "keyauth_sellerkey")
+    if not sellerkey:
+        return jsonify(ok=False, error="no Seller key configured"), 400
+
+    params = {"sellerkey": sellerkey}
+    if action == "ban":
+        if not key:
+            return jsonify(ok=False, error="missing key"), 400
+        params.update({"type": "ban", "key": key, "reason": reason, "userToo": "true"})
+    elif action == "banuser":
+        if not user:
+            return jsonify(ok=False, error="missing user"), 400
+        params.update({"type": "banuser", "user": user, "reason": reason})
+    elif action == "unbanuser":
+        if not user:
+            return jsonify(ok=False, error="missing user"), 400
+        params.update({"type": "unbanuser", "user": user})
+    elif action == "resethwid":
+        if not user:
+            return jsonify(ok=False, error="missing user"), 400
+        params.update({"type": "resethwid", "user": user})
+    elif action == "note":
+        if not key:
+            return jsonify(ok=False, error="missing key"), 400
+        params.update({"type": "note", "key": key, "note": note})
+    elif action == "edit":
+        if not key:
+            return jsonify(ok=False, error="missing key"), 400
+        try:
+            d = int(days)
+        except (TypeError, ValueError):
+            d = -1
+        if d < 0:
+            return jsonify(ok=False, error="invalid duration (days)"), 400
+        params.update({"type": "editlicense", "key": key, "days": d})
+    elif action == "delete":
+        if not key:
+            return jsonify(ok=False, error="missing key"), 400
+        params.update({"type": "dellicense", "key": key})
+
+    ok, resp = _ka_get(params)
+    msg = str(resp.get("message") or ("done" if ok else "failed"))
+    # audit trail (local, tiny): who did what, on which target, with what answer
+    db.execute(
+        "INSERT INTO commands(machine_id, command, params, status, result, error, requested_at, finished_at) "
+        "VALUES('keyauth', ?, ?, ?, ?, '', ?, ?)",
+        (action, _clean(json.dumps({"key": _ka_masked(key), "user": user, "reason": reason, "note": note}), 160),
+         "done" if ok else "error", _clean(msg, 200), time.time(), time.time()),
+    )
+    db.commit()
+    return jsonify(ok=ok, message=msg)
 
 
 # ------------------------------------------------------------------ startup

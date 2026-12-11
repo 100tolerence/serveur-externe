@@ -30,7 +30,7 @@ python client.py
 ## Roles and permissions
 
 - **Administrator**: full access (accounts, machine deletion, all categories,
-  process control, "Forget" buttons).
+  process control, "Forget" buttons, **KeyAuth**).
 - **Viewer**: sees the machine list and can open a PC, but every category is
   locked by default. From the **Users** page an admin can grant, per viewer:
   - `System` — PC name, Windows key, CPU, GPU, storage;
@@ -38,6 +38,35 @@ python client.py
   - `Processes` — process list (read-only);
   - `Process control` — pause / resume / kill processes;
   - `Delete machines` — remove machines from the list.
+
+## KeyAuth page (admin)
+
+The **KeyAuth** category manages the licenses of the application
+(keyauth.cc). Save the **Seller key** (KeyAuth dashboard → Seller → your
+seller API key) once in the page header: it is stored server-side in the local
+SQLite and is never sent back to the browser — every call to the Seller API is
+proxied by the server (`/api/keyauth/*`), CSRF-checked, admin-only.
+
+The table shows every license with its **duration**, who **generated** it and
+when, its **status** (Used / Unused / Banned), **who uses it**, its **note**
+and its **level** — with the remote actions per row:
+
+- **Note** — set the note attached to the license;
+- **Edit** — change the duration (days);
+- **Ban** — ban the license and its user (reason optional);
+- **HWID** — reset the HWID of the user behind the license;
+- **Ban user / Unban** — ban or unban the user;
+- **Delete** — remove the license permanently.
+
+Every action is written to a local audit trail in the database.
+
+## Hardening
+
+Strict response headers on every page: `Content-Security-Policy`
+(no inline JavaScript anywhere), `X-Frame-Options: DENY`,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and
+`Cache-Control: no-store` on API answers. Login is rate-limited per IP
+(6 tries then a 60 s lock) and sessions are CSRF-protected.
 
 ## Memory across restarts (important)
 

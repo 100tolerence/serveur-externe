@@ -95,3 +95,14 @@
 
   window.appConfirm = appConfirm;
 })();
+
+/* Sentinel — top bar clock (moved from the inline layout script: strict CSP). */
+(function () {
+  'use strict';
+  var el = document.getElementById('clock');
+  if (!el) return;
+  var fmt = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  function tick() { el.textContent = fmt.format(new Date()); }
+  tick();
+  setInterval(tick, 1000);
+})();
