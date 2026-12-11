@@ -205,6 +205,21 @@
     return fmtStamp.format(new Date(k.expires * 1000)) + ' <span class="muted">· ' + rem + ' left</span>';
   }
 
+  // dernier reset HWID + cooldown restant (1 reset libre-service / 7 jours)
+  function resetLabel(k) {
+    if (!k.hwid) return '';
+    var style = ' style="display:block;font-size:12px;margin-top:2px"';
+    if (!k.last_reset) return '<span class="muted"' + style + '>never reset</span>';
+    var when = fmtDate.format(new Date(k.last_reset * 1000));
+    var left = (k.next_reset || 0) - Date.now() / 1000;
+    if (left <= 0) return '<span class="muted"' + style + '>last reset ' + when + ' · reset available</span>';
+    var d = Math.floor(left / 86400);
+    var h = Math.floor((left % 86400) / 3600);
+    var m = Math.floor((left % 3600) / 60);
+    var rem = d > 0 ? d + 'd ' + h + 'h' : (h > 0 ? h + 'h ' + m + 'm' : m + 'm');
+    return '<span class="muted"' + style + '>last reset ' + when + ' · next in ' + rem + '</span>';
+  }
+
   function chip(k) {
     if (k.status === 'suspended') return '<span class="ka-chip is-bad">Suspended</span>';
     if (k.status === 'expired') return '<span class="ka-chip is-warn">Expired</span>';
@@ -251,7 +266,7 @@
           (k.genby ? ' <span class="muted">· ' + esc(k.genby) + '</span>' : '') + '</td>' +
         '<td>' + chip(k) + '</td>' +
         '<td class="num">' + expiresLabel(k) + '</td>' +
-        '<td class="num" title="' + esc(k.hwid) + '">' + (k.hwid ? esc(shortHw(k.hwid)) : '<span class="muted">—</span>') + '</td>' +
+        '<td class="num" title="' + esc(k.hwid) + '">' + (k.hwid ? esc(shortHw(k.hwid)) + resetLabel(k) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + (k.usedby ? esc(k.usedby) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + (k.last_seen ? fmtStamp.format(new Date(k.last_seen * 1000)) : '<span class="muted">—</span>') + '</td>' +
         '<td class="ka-note" title="' + esc(k.note) + '">' + (k.note ? esc(k.note) : '<span class="muted">—</span>') + '</td>' +
@@ -349,7 +364,7 @@
   var LABELS = {
     suspend: ['Suspend key', 'Suspend this key? The user will be refused immediately (HWID and remaining time are kept).'],
     resume: ['Resume key', 'Resume this key? It works again exactly where it stopped.'],
-    resethwid: ['Reset HWID', 'Unbind this PC? The next redeem will bind the new machine — remaining time is untouched.'],
+    resethwid: ['Reset HWID', 'Unbind this PC? The next redeem will bind the new machine — remaining time is untouched. This also counts as the key\'s last reset, so the user\'s 7-day cooldown restarts.'],
     note: ['Edit note', 'Set the note attached to this key.'],
     delete: ['Delete key', 'Delete this key PERMANENTLY? The user loses access immediately and nothing can restore it.']
   };

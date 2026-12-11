@@ -150,7 +150,8 @@ SCHEMA = (
         last_ip     TEXT NOT NULL DEFAULT '',
         expires     DOUBLE PRECISION NOT NULL DEFAULT 0,
         suspended   INTEGER NOT NULL DEFAULT 0,
-        susp_reason TEXT NOT NULL DEFAULT ''
+        susp_reason TEXT NOT NULL DEFAULT '',
+        last_reset  DOUBLE PRECISION NOT NULL DEFAULT 0
     )
     """,
     """
@@ -181,6 +182,7 @@ def ensure_db():
             db.execute(stmt)
         _migrate_users(db)
         _migrate_commands(db)
+        _migrate_keys(db)
         db.commit()
         _bootstrap_admin(db)
     finally:
@@ -220,6 +222,13 @@ def _migrate_commands(db):
         db.execute("ALTER TABLE commands ADD COLUMN params TEXT NOT NULL DEFAULT ''")
     for legacy, current in LEGACY_CATS.items():
         db.execute("UPDATE commands SET command = ? WHERE command = ?", (current, legacy))
+
+
+def _migrate_keys(db):
+    """Adds the last_reset column (HWID reset cooldown) to older local databases."""
+    cols = [r["name"] for r in db.execute("PRAGMA table_info(keys)").fetchall()]
+    if "last_reset" not in cols:
+        db.execute("ALTER TABLE keys ADD COLUMN last_reset DOUBLE PRECISION NOT NULL DEFAULT 0")
 
 
 def _prune_commands(db):
@@ -1136,6 +1145,7 @@ KEY_UNIT_LABELS = {
     "month": "month", "year": "year", "lifetime": "Lifetime",
 }
 HASH_RE = re.compile(r"[0-9a-fA-F]{64}")
+HWID_RESET_COOLDOWN = 7 * 86400.0                         # one self-service HWID reset per 7 days
 APP_HASH_ENV = (os.environ.get("HERMURE_APP_HASH") or "").strip().lower()
 
 _app_hash = hashlib.sha256
@@ -1190,7 +1200,21 @@ def _key_row_json(row, now):
     d = dict(row)
     d["suspended"] = bool(d["suspended"])
     d["status"] = _key_status(row, now)
+    last = float(d.get("last_reset") or 0)
+    d["next_reset"] = last + HWID_RESET_COOLDOWN if last else 0
     return d
+
+
+def _fmt_left(secs):
+    """Human duration for the cooldown message: '3d 4h', '5h 12m', '40m'."""
+    d, rem = divmod(int(secs), 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return "%dd %dh" % (d, h)
+    if h:
+        return "%dh %dm" % (h, m)
+    return "%dm" % max(m, 1)
 
 
 # ── .exe hash (the anti-forgery lock) ────────────────────────────────────────────────────
@@ -1280,7 +1304,7 @@ def api_app_redeem():
 
     now = time.time()
     if row["hwid"] and row["hwid"] != hwid:
-        return jsonify(ok=False, error="This key is locked to another machine. Open a ticket for a HWID reset."), 403
+        return jsonify(ok=False, error="This key is locked to another machine. Use Reset HWID (once every 7 days) to move it here."), 403
     if row["expires"] and now >= row["expires"]:
         return jsonify(ok=False, error="This key has expired."), 403
 
@@ -1305,6 +1329,68 @@ def api_app_redeem():
         )
     db.commit()
     return jsonify(ok=True, expiry=int(expires or 0), lifetime=not expires, server_time=now)
+
+
+@app.route("/api/app/hwid-reset", methods=["POST"])
+def api_app_hwid_reset():
+    """Self-service HWID reset from Hermure, at most ONE per key every 7 days. Body:
+    { key, hwid, app_hash, machine }. Same checks as the redeem (rate limit → key format →
+    .exe hash → existence → suspension). The new PC takes the key, the remaining time is
+    kept, and the cooldown starts now. Asking again from the bound PC costs nothing."""
+    ip = _client_ip()
+    if not _redeem_allowed(ip):
+        return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
+
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or "").strip()
+    hwid = str(data.get("hwid") or "").strip()
+    app_hash = str(data.get("app_hash") or "").strip().lower()
+    machine = _clean(data.get("machine"), 60)
+
+    if not _valid_key(key):
+        return jsonify(ok=False, error="Invalid key — check it and try again."), 400
+    if not _valid_hwid(hwid):
+        return jsonify(ok=False, error="Invalid machine identifier."), 400
+
+    db = get_db()
+    expected = _app_hash_effective(db)
+    if not expected:
+        return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
+    if not secrets.compare_digest(app_hash, expected):
+        return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
+
+    row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return jsonify(ok=False, error="Invalid key — check it and try again."), 404
+    if row["suspended"]:
+        return jsonify(ok=False, error="This key is suspended."), 403
+
+    now = time.time()
+    if row["expires"] and now >= row["expires"]:
+        return jsonify(ok=False, error="This key has expired - it cannot be reset."), 403
+    if not row["hwid"]:
+        return jsonify(ok=False, error="This key is not bound to a PC yet — just redeem it."), 400
+    if row["hwid"] == hwid:
+        return jsonify(ok=True, expiry=int(row["expires"] or 0), lifetime=not row["expires"],
+                       server_time=now, next_reset=int((row["last_reset"] or 0) + HWID_RESET_COOLDOWN) if row["last_reset"] else 0,
+                       message="This PC is already bound to your key - nothing to reset.")
+
+    last = float(row["last_reset"] or 0)
+    if last and now - last < HWID_RESET_COOLDOWN:
+        left = HWID_RESET_COOLDOWN - (now - last)
+        return jsonify(ok=False, retry_after=int(left),
+                       error="HWID already reset recently - next reset available in %s." % _fmt_left(left)), 429
+
+    db.execute(
+        "UPDATE keys SET hwid = ?, usedby = ?, last_reset = ?, last_seen = ?, last_ip = ? WHERE key = ?",
+        (hwid, machine or "Unknown-PC", now, now, ip, key),
+    )
+    db.commit()
+    return jsonify(
+        ok=True, expiry=int(row["expires"] or 0), lifetime=not row["expires"], server_time=now,
+        next_reset=int(now + HWID_RESET_COOLDOWN),
+        message="HWID reset - this PC is now bound to your key.",
+    )
 
 
 # ── Keys page (panel) ────────────────────────────────────────────────────────────────────
@@ -1410,7 +1496,7 @@ def api_keys_action():
     elif action == "resethwid":
         if not row["hwid"]:
             return jsonify(ok=False, error="this key was never used — no HWID to reset"), 400
-        db.execute("UPDATE keys SET hwid = '', last_ip = '' WHERE key = ?", (key,))
+        db.execute("UPDATE keys SET hwid = '', last_ip = '', last_reset = ? WHERE key = ?", (time.time(), key))
         msg = "HWID reset — the next redeem will bind the new machine (remaining time untouched)."
     elif action == "note":
         db.execute("UPDATE keys SET note = ? WHERE key = ?", (note, key))
@@ -1451,17 +1537,22 @@ def _sanitize_imported_key(u):
         first_used = last_seen = expires = 0.0
     hwid = _clean(u.get("hwid"), 64)
     suspended = 1 if u.get("suspended") in (1, "1", True) else 0
+    try:
+        last_reset = float(u.get("last_reset") or 0)
+    except (TypeError, ValueError):
+        last_reset = 0.0
     return (
         key, duration, unit, _clean(u.get("note"), 160), _clean(u.get("genby"), 32),
         gendate, hwid, _clean(u.get("usedby"), 60), first_used, last_seen,
         _clean(u.get("last_ip"), 60), expires, suspended, _clean(u.get("susp_reason"), 160),
+        last_reset,
     )
 
 
 _INSERT_KEY = (
     "INSERT OR REPLACE INTO keys(key, duration, unit, note, genby, gendate, hwid, usedby, "
-    "first_used, last_seen, last_ip, expires, suspended, susp_reason) "
-    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "first_used, last_seen, last_ip, expires, suspended, susp_reason, last_reset) "
+    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
