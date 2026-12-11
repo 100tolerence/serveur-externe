@@ -57,6 +57,11 @@ SQLite and the application talks to THIS server.
   existence → suspension → HWID lock → expiry. The first valid redeem binds the
   HWID and starts the duration; the answer carries `expiry` (unix seconds,
   `0` = lifetime).
+- `POST /api/app/hwid-reset` — body `{ key, hwid, app_hash, machine }`. Self-service
+  HWID reset from the application: **one per key every 7 days**. The new PC takes the
+  key, the remaining time is kept. A refusal during the cooldown answers `429` with the
+  time left. The panel shows the last reset and the time left before the next one; the
+  manual **HWID** action of the panel bypasses the cooldown and is recorded as a reset.
 
 ## Run the client on a supervised PC
 

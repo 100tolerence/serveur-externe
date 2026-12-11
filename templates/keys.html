@@ -26,7 +26,6 @@
     <button type="button" class="btn btn-danger-solid {{ '' if hash_configured else 'hidden' }}" id="hk-clear">Forget</button>
   </div>
   <p class="ka-conn-hint">The hash is computed HERE from the file you upload (the .exe is never stored). Every redeem sends the hash of its own .exe: only a perfect match passes — a modified or faked Hermure is refused. A pasted hash works too (certutil -hashfile Hermure.exe SHA256).</p>
-  <p class="ka-conn-hint">HWID resets are allowed one every 7 days per key — the remaining cooldown is shown in the table, and the manual reset from a row overrides it when a ticket really needs it.</p>
 </section>
 
 <section class="toolbar">
@@ -73,7 +72,6 @@
           <th>Status</th>
           <th>Expires</th>
           <th>HWID</th>
-          <th>Last HWID reset</th>
           <th>Used by</th>
           <th>Last seen</th>
           <th>Note</th>

@@ -28,7 +28,6 @@
 
   var fmtDate = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
   var fmtStamp = new Intl.DateTimeFormat('en-GB', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
-  var RESET_COOLDOWN = 7 * 86400; /* one HWID reset every 7 days */
 
   /* ---------------- toast / error ---------------- */
   var toastTimer = null;
@@ -206,28 +205,19 @@
     return fmtStamp.format(new Date(k.expires * 1000)) + ' <span class="muted">· ' + rem + ' left</span>';
   }
 
-  /* seconds still left before the next HWID reset (server value, local fallback) */
-  function resetWait(k) {
-    if (k.reset_wait !== undefined && k.reset_wait !== null) return k.reset_wait;
-    var last = k.hwid_reset_at || 0;
-    return Math.max(0, Math.floor(last + RESET_COOLDOWN - Date.now() / 1000));
-  }
-
-  function fmtWait(sec) {
-    sec = Math.max(0, Math.floor(sec));
-    var d = Math.floor(sec / 86400);
-    var h = Math.floor((sec % 86400) / 3600);
-    var m = Math.floor((sec % 3600) / 60);
-    return d > 0 ? d + 'd ' + h + 'h' : (h > 0 ? h + 'h ' + m + 'm' : m + 'm');
-  }
-
+  // dernier reset HWID + cooldown restant (1 reset libre-service / 7 jours)
   function resetLabel(k) {
-    var last = k.hwid_reset_at || 0;
-    if (!last) return '<span class="muted">—</span>';
-    var html = fmtStamp.format(new Date(last * 1000));
-    var wait = resetWait(k);
-    if (wait > 0) html += ' <span class="muted">· cooldown ' + fmtWait(wait) + ' left</span>';
-    return html;
+    if (!k.hwid) return '';
+    var style = ' style="display:block;font-size:12px;margin-top:2px"';
+    if (!k.last_reset) return '<span class="muted"' + style + '>never reset</span>';
+    var when = fmtDate.format(new Date(k.last_reset * 1000));
+    var left = (k.next_reset || 0) - Date.now() / 1000;
+    if (left <= 0) return '<span class="muted"' + style + '>last reset ' + when + ' · reset available</span>';
+    var d = Math.floor(left / 86400);
+    var h = Math.floor((left % 86400) / 3600);
+    var m = Math.floor((left % 3600) / 60);
+    var rem = d > 0 ? d + 'd ' + h + 'h' : (h > 0 ? h + 'h ' + m + 'm' : m + 'm');
+    return '<span class="muted"' + style + '>last reset ' + when + ' · next in ' + rem + '</span>';
   }
 
   function chip(k) {
@@ -276,8 +266,7 @@
           (k.genby ? ' <span class="muted">· ' + esc(k.genby) + '</span>' : '') + '</td>' +
         '<td>' + chip(k) + '</td>' +
         '<td class="num">' + expiresLabel(k) + '</td>' +
-        '<td class="num" title="' + esc(k.hwid) + '">' + (k.hwid ? esc(shortHw(k.hwid)) : '<span class="muted">—</span>') + '</td>' +
-        '<td class="num">' + resetLabel(k) + '</td>' +
+        '<td class="num" title="' + esc(k.hwid) + '">' + (k.hwid ? esc(shortHw(k.hwid)) + resetLabel(k) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + (k.usedby ? esc(k.usedby) : '<span class="muted">—</span>') + '</td>' +
         '<td>' + (k.last_seen ? fmtStamp.format(new Date(k.last_seen * 1000)) : '<span class="muted">—</span>') + '</td>' +
         '<td class="ka-note" title="' + esc(k.note) + '">' + (k.note ? esc(k.note) : '<span class="muted">—</span>') + '</td>' +
@@ -375,17 +364,14 @@
   var LABELS = {
     suspend: ['Suspend key', 'Suspend this key? The user will be refused immediately (HWID and remaining time are kept).'],
     resume: ['Resume key', 'Resume this key? It works again exactly where it stopped.'],
-    resethwid: ['Reset HWID', 'Unbind this PC? The next redeem will bind the new machine — remaining time is untouched. One HWID reset is allowed every 7 days.'],
+    resethwid: ['Reset HWID', 'Unbind this PC? The next redeem will bind the new machine — remaining time is untouched. This also counts as the key\'s last reset, so the user\'s 7-day cooldown restarts.'],
     note: ['Edit note', 'Set the note attached to this key.'],
     delete: ['Delete key', 'Delete this key PERMANENTLY? The user loses access immediately and nothing can restore it.']
   };
 
-  function openModal(act, key, note, reason, force) {
-    pending = { act: act, key: key, force: !!force };
+  function openModal(act, key, note, reason) {
+    pending = { act: act, key: key };
     var L = LABELS[act] || [act, 'Confirm?'];
-    if (act === 'resethwid' && force) {
-      L = ['Manual HWID reset', 'The 7-day cooldown is NOT over yet, this reset overrides it. The 7-day window restarts from NOW, and the next redeem will bind the new machine (remaining time is untouched).'];
-    }
     mTitle.textContent = L[0];
     mMsg.textContent = L[1] + ' (' + key + ')';
     fReason.classList.toggle('hidden', act !== 'suspend');
@@ -411,8 +397,7 @@
       action: pending.act,
       key: pending.key,
       reason: document.getElementById('hk-in-reason').value,
-      note: document.getElementById('hk-in-note').value,
-      force: !!pending.force
+      note: document.getElementById('hk-in-note').value
     };
     var r = await api('/api/keys/action', body);
     closeModal();
@@ -439,15 +424,6 @@
     }
     if (act === 'suspend') { openModal('suspend', key, k && k.note, (k && k.susp_reason) || ''); return; }
     if (act === 'note') { openModal('note', key, (k && k.note) || ''); return; }
-    if (act === 'resethwid') {
-      var wait = k ? resetWait(k) : 0;
-      if (wait > 0) {
-        openModal('resethwid', key, '', '', true);
-      } else {
-        openModal('resethwid', key);
-      }
-      return;
-    }
     openModal(act, key);
   });
 
