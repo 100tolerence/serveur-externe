@@ -8,8 +8,48 @@ agent that runs on each supervised Windows PC.
 1. Push this repository to GitHub.
 2. On Render: **New + → Blueprint** → pick the repository. `render.yaml`
    does the rest (Python 3.12, gunicorn start command).
-3. Set the `ADMIN_PASSWORD` environment variable when Render asks for it —
-   this creates your administrator account (`ADMIN_USERNAME`, default `admin`).
+3. Set the environment variables when Render asks for them — see the
+   table below.
+
+## Environment variables (Render → your service → Environment)
+
+| Variable | Required | What it does |
+| --- | --- | --- |
+| `ADMIN_USERNAME` | recommended | Administrator login name (default `admin`). |
+| `ADMIN_PASSWORD` | **yes** | Administrator password — creates the admin account at first start. |
+| `SECRET_KEY` | recommended | Flask session signing key. `render.yaml` auto-generates one; setting it yourself keeps sessions valid across restarts. |
+| `KEYAUTH_SELLERKEY` | **yes (KeyAuth page)** | Your Seller API key (keyauth.cc dashboard → Seller → Settings → Seller Key). **This is the key that makes the KeyAuth page load the licenses.** Set here, it survives Render restarts (the free plan wipes the SQLite disk): the panel reconnects to the Seller API on its own after every restart. |
+| `PYTHON_VERSION` | no | Pinned by `render.yaml` (`3.12.8`). |
+| `SENTINEL_ONLINE_THRESHOLD` | no | Seconds without heartbeat before a PC shows offline (default `30`). |
+
+After changing environment variables on Render, **save and redeploy** so the
+new values are applied.
+
+## KeyAuth page (admin)
+
+The **KeyAuth** category manages the licenses of the application
+(keyauth.cc). The panel talks to the **Seller API** (`keyauth.win/api/seller/`,
+with `keyauth.cc` as fallback) — keyauth.cc's main website is behind a
+Cloudflare browser challenge that blocks server-side clients, so the panel
+routes every call through the working API host.
+
+The Seller key comes either from the `KEYAUTH_SELLERKEY` environment variable
+(recommended on Render) or pasted once in the page header (stored server-side
+in the local SQLite, never sent back to the browser). Every call to the Seller
+API is proxied by the server (`/api/keyauth/*`), CSRF-checked, admin-only.
+
+The table shows every license with its **duration**, who **generated** it and
+when, its **status** (Used / Unused / Banned), **who uses it**, its **note**
+and its **level** — with the remote actions per row:
+
+- **Note** — set the note attached to the license;
+- **Edit** — change the duration (days);
+- **Ban** — ban the license and its user (reason optional);
+- **HWID** — reset the HWID of the user behind the license;
+- **Ban user / Unban** — ban or unban the user;
+- **Delete** — remove the license permanently.
+
+Every action is written to a local audit trail in the database.
 
 ## Run the client on a supervised PC
 
@@ -38,27 +78,6 @@ python client.py
   - `Processes` — process list (read-only);
   - `Process control` — pause / resume / kill processes;
   - `Delete machines` — remove machines from the list.
-
-## KeyAuth page (admin)
-
-The **KeyAuth** category manages the licenses of the application
-(keyauth.cc). Save the **Seller key** (KeyAuth dashboard → Seller → your
-seller API key) once in the page header: it is stored server-side in the local
-SQLite and is never sent back to the browser — every call to the Seller API is
-proxied by the server (`/api/keyauth/*`), CSRF-checked, admin-only.
-
-The table shows every license with its **duration**, who **generated** it and
-when, its **status** (Used / Unused / Banned), **who uses it**, its **note**
-and its **level** — with the remote actions per row:
-
-- **Note** — set the note attached to the license;
-- **Edit** — change the duration (days);
-- **Ban** — ban the license and its user (reason optional);
-- **HWID** — reset the HWID of the user behind the license;
-- **Ban user / Unban** — ban or unban the user;
-- **Delete** — remove the license permanently.
-
-Every action is written to a local audit trail in the database.
 
 ## Hardening
 

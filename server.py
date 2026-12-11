@@ -1086,9 +1086,14 @@ def _security_headers(resp):
 # who generated it, whether it is used / by whom, its note — and the remote actions
 # (ban, edit, delete, HWID reset). The panel PROXIES the KeyAuth Seller API
 # (https://keyauth.win/api/seller/) server-side: the seller key never reaches the
-# browser (it is stored in the local SQLite, read only by the admin endpoints).
+# browser. It is stored in the local SQLite AND, for Render (the free plan wipes the
+# disk on every restart), in the KEYAUTH_SELLERKEY environment variable — env first,
+# so the licenses keep loading after any restart without re-pasting the key.
+# NOTE: keyauth.cc itself answers 403 (Cloudflare browser challenge) to server-side
+# clients — keyauth.win is THE API host that answers; keyauth.cc stays as a fallback.
 KA_API = "https://keyauth.win/api/seller/"
-KA_FALLBACK_API = "https://api.keyauth.cc/v1/seller/"
+KA_FALLBACK_API = "https://keyauth.cc/api/seller/"
+KA_SELLERKEY_ENV = (os.environ.get("KEYAUTH_SELLERKEY") or "").strip()
 KA_TIMEOUT = 15
 KA_ACTIONS = ("ban", "banuser", "unbanuser", "resethwid", "note", "edit", "delete")
 
@@ -1131,39 +1136,59 @@ def _ka_get(params):
                 body = resp.read(2_000_000)
             data = json.loads(body.decode("utf-8", "replace"))
         except Exception as exc:  # noqa: BLE001
+            # a Cloudflare challenge page answers HTML, not JSON: name it explicitly
             last = "KeyAuth unreachable (%s)." % exc.__class__.__name__
             continue
         if not isinstance(data, dict):
-            last = "Unexpected answer from KeyAuth."
+            last = "KeyAuth answered a block page (Cloudflare) — try again or use keyauth.win."
             continue
         return bool(data.get("success")), data
     return False, {"message": last}
 
 
+# Field order of a positional (list) row of the Seller API "fetchallkeys" answer.
+KA_LIST_FIELDS = ("key", "expiry", "level", "genby", "usedat", "gendate", "usedby_by", "note", "status")
+
+
 def _ka_key_info(raw):
-    """Normalizes one license row of the Seller API across field-name variants."""
+    """Normalizes one license row of the Seller API across field-name variants —
+    rows come either as objects ({"key": …, "expiry": …}) or as positional lists."""
+    if isinstance(raw, (list, tuple)):
+        raw = {name: (raw[i] if i < len(raw) else "") for i, name in enumerate(KA_LIST_FIELDS)}
     if not isinstance(raw, dict):
         return None
-    used = str(raw.get("status") or "").lower()
+    status = str(raw.get("status") or "")
+    status_l = status.lower()
+    # "Not Used" CONTAINS "used" as a substring: test the exact forms
+    is_used = (status_l == "used") or ("used" in status_l and "not used" not in status_l)
     return {
         "key": str(raw.get("key") or ""),
         "expiry": str(raw.get("expiry") or raw.get("duration") or ""),
         "genby": str(raw.get("genby") or raw.get("genkey") or ""),
         "gendate": str(raw.get("gendate") or ""),
-        "status": str(raw.get("status") or ""),
-        "used": "used" in used or bool(raw.get("usedby_by")) or bool(raw.get("used_by")),
+        "status": status,
+        "used": is_used or bool(raw.get("usedby_by")) or bool(raw.get("used_by")),
         "usedby": str(raw.get("usedby_by") or raw.get("used_by") or raw.get("usedby") or ""),
         "note": str(raw.get("note") or ""),
         "level": str(raw.get("level") or ""),
-        "banned": bool(raw.get("banned")) or "ban" in used,
+        "banned": bool(raw.get("banned")) or ("ban" in status_l and "unban" not in status_l),
     }
+
+
+def _ka_sellerkey(db):
+    """The effective Seller key: the one saved from the panel, else the KEYAUTH_SELLERKEY
+    environment variable (survives the Render restarts that wipe the SQLite disk)."""
+    stored = _kv_get(db, "keyauth_sellerkey")
+    if stored:
+        return stored
+    return KA_SELLERKEY_ENV
 
 
 @app.route("/keyauth", methods=["GET"])
 @admin_required
 def keyauth_page():
     db = get_db()
-    stored = _kv_get(db, "keyauth_sellerkey")
+    stored = _ka_sellerkey(db)
     return render_template(
         "keyauth.html",
         active="keyauth",
@@ -1180,7 +1205,7 @@ def api_keyauth_status():
     if current_user()["role"] != "admin":
         return jsonify(ok=False, error="administrators only"), 403
     db = get_db()
-    stored = _kv_get(db, "keyauth_sellerkey")
+    stored = _ka_sellerkey(db)
     return jsonify(ok=True, configured=bool(stored), masked=_ka_masked(stored))
 
 
@@ -1201,7 +1226,10 @@ def api_keyauth_settings():
         return jsonify(ok=True, configured=True, masked=_ka_masked(sellerkey))
     db.execute("DELETE FROM app_kv WHERE key = 'keyauth_sellerkey'")
     db.commit()
-    return jsonify(ok=True, configured=False, masked="")
+    # "Forget" clears the stored key — but the KEYAUTH_SELLERKEY environment variable,
+    # when set (Render), keeps providing the key: report the EFFECTIVE state.
+    effective = _ka_sellerkey(db)
+    return jsonify(ok=True, configured=bool(effective), masked=_ka_masked(effective))
 
 
 @app.route("/api/keyauth/keys")
@@ -1209,13 +1237,13 @@ def api_keyauth_settings():
 def api_keyauth_keys():
     """All the licenses of the application (Seller API type=fetchallkeys)."""
     db = get_db()
-    sellerkey = _kv_get(db, "keyauth_sellerkey")
+    sellerkey = _ka_sellerkey(db)
     if not sellerkey:
         return jsonify(ok=False, error="no Seller key configured"), 400
-    ok, data = _ka_get({"sellerkey": sellerkey, "type": "fetchallkeys", "format": "1"})
+    ok, data = _ka_get({"sellerkey": sellerkey, "type": "fetchallkeys"})
     if not ok:
         return jsonify(ok=False, error=str(data.get("message") or "fetch failed")), 502
-    raw = data.get("keys") if isinstance(data.get("keys"), list) else []
+    raw = data.get("keys") if isinstance(data.get("keys"), (list, tuple)) else []
     keys = [k for k in (_ka_key_info(x) for x in raw) if k]
     return jsonify(ok=True, keys=keys, count=len(keys))
 
@@ -1237,7 +1265,7 @@ def api_keyauth_action():
     if action not in KA_ACTIONS:
         return jsonify(ok=False, error="unknown action"), 400
     db = get_db()
-    sellerkey = _kv_get(db, "keyauth_sellerkey")
+    sellerkey = _ka_sellerkey(db)
     if not sellerkey:
         return jsonify(ok=False, error="no Seller key configured"), 400
 
