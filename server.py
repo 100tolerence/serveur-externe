@@ -26,6 +26,8 @@ Start locally (test):
 """
 
 import json
+import base64
+import hmac
 import os
 import re
 import secrets
@@ -36,7 +38,7 @@ from datetime import timedelta
 from functools import wraps
 
 from flask import (
-    Flask, abort, flash, g, jsonify, redirect, render_template, request,
+    Flask, Response, abort, flash, g, jsonify, redirect, render_template, request,
     session, url_for,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -1330,7 +1332,107 @@ def _redeem_allowed(ip):
 
 
 # ── public endpoint used by Hermure ──────────────────────────────────────────────────────
+
+# ── canal H1 : même enveloppe que le client Hermure (core/secure.rs) ────────────────────
+# Le secret partagé n'est PAS écrit dans ce fichier : variable d'environnement
+# HERMURE_LINK_SECRET (32 caractères, identique au secret compilé dans le client).
+LINK_SECRET = os.environ.get("HERMURE_LINK_SECRET") or ""
+LINK_WINDOW_S = 300                                       # horodatage accepté : ±5 min
+_link_seen = {}                                           # nonce -> instant (anti-rejeu)
+_link_lock = threading.Lock()
+
+
+def _link_secret():
+    raw = LINK_SECRET.encode("utf-8")
+    return raw if len(raw) == 32 else None
+
+
+def _link_xor(data, sec, nonce_hex):
+    """Flux de clés : sha256(secret ‖ "H1" ‖ nonce ‖ compteur u32 LE), bloc après bloc."""
+    out = b""
+    counter = 0
+    while len(out) < len(data):
+        out += hashlib.sha256(sec + b"H1" + nonce_hex.encode("ascii") + counter.to_bytes(4, "little")).digest()
+        counter += 1
+    return bytes(a ^ b for a, b in zip(data, out))
+
+
+def _link_mac(sec, msg):
+    return hmac.new(sec, msg, hashlib.sha256).hexdigest()
+
+
+def _link_seal(text, sec):
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    ct = _link_xor(text.encode("utf-8"), sec, nonce)
+    head = "H1|%s|%s|" % (ts, nonce)
+    sig = _link_mac(sec, head.encode("ascii") + ct)
+    return head + base64.b64encode(ct).decode("ascii") + "|" + sig
+
+
+def _link_open(raw, sec):
+    """Ouvre l'enveloppe du client : (texte, None) ou (None, message d'erreur)."""
+    parts = raw.strip().split("|")
+    if len(parts) != 5 or parts[0] != "H1":
+        return None, "Invalid envelope."
+    _, ts, nonce, b64, sig = parts
+    if not re.fullmatch(r"[0-9a-f]{32}", nonce) or not re.fullmatch(r"[0-9a-f]{64}", sig):
+        return None, "Invalid envelope."
+    try:
+        ct = base64.b64decode(b64, validate=True)
+    except ValueError:
+        return None, "Invalid envelope."
+    good = _link_mac(sec, ("H1|%s|%s|" % (ts, nonce)).encode("ascii") + ct)
+    if not secrets.compare_digest(good, sig):
+        return None, "Signature check failed."
+    if not ts.isdigit() or abs(time.time() - int(ts)) > LINK_WINDOW_S:
+        return None, "Timestamp out of range."
+    now = time.time()
+    with _link_lock:
+        for k in [k for k, t in _link_seen.items() if now - t > LINK_WINDOW_S]:
+            _link_seen.pop(k, None)
+        if nonce in _link_seen:
+            return None, "Replay detected."
+        _link_seen[nonce] = now
+    try:
+        return _link_xor(ct, sec, nonce).decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "Invalid envelope."
+
+
+def _link_h1(view):
+    """Route de licence : le corps doit arriver dans l'enveloppe H1, la réponse y repart.
+    Les refus (signature, horodatage, rejeu, secret absent) sont des JSON clairs ok:false."""
+    @wraps(view)
+    def wrapper(*args, **kwargs):
+        sec = _link_secret()
+        if sec is None:
+            return jsonify(ok=False, error="License server not configured yet — contact the support."), 503
+        raw = request.get_data(as_text=True)
+        if not raw.lstrip().startswith("H1|"):
+            return jsonify(ok=False, error="Secure channel required."), 400
+        txt, err = _link_open(raw, sec)
+        if err:
+            return jsonify(ok=False, error=err), 403
+        try:
+            body = json.loads(txt) if txt.strip() else {}
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return jsonify(ok=False, error="Invalid request body."), 400
+        g.h1_body = body
+        resp = app.make_response(view(*args, **kwargs))
+        return Response(_link_seal(resp.get_data(as_text=True), sec),
+                        status=resp.status_code, mimetype="text/plain")
+    return wrapper
+
+
+def _h1_body():
+    return getattr(g, "h1_body", None) or {}
+
+
 @app.route("/api/app/redeem", methods=["POST"])
+@_link_h1
 def api_app_redeem():
     """The application asks HERE (and only here). Body: { key, hwid, app_hash, machine }.
     Order of the checks: rate limit → key format → .exe hash → key existence →
@@ -1340,7 +1442,7 @@ def api_app_redeem():
     if not _redeem_allowed(ip):
         return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
 
-    data = request.get_json(silent=True) or {}
+    data = _h1_body()
     key = str(data.get("key") or "").strip()
     hwid = str(data.get("hwid") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
@@ -1399,6 +1501,7 @@ def api_app_redeem():
 
 
 @app.route("/api/app/hwid-reset", methods=["POST"])
+@_link_h1
 def api_app_hwid_reset():
     """Self-service HWID reset from Hermure, at most ONE per key every 7 days. Body:
     { key, hwid, app_hash, machine }. Same checks as the redeem (rate limit → key format →
@@ -1408,7 +1511,7 @@ def api_app_hwid_reset():
     if not _redeem_allowed(ip):
         return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
 
-    data = request.get_json(silent=True) or {}
+    data = _h1_body()
     key = str(data.get("key") or "").strip()
     hwid = str(data.get("hwid") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
@@ -1461,13 +1564,14 @@ def api_app_hwid_reset():
 
 
 @app.route("/api/app/check", methods=["POST"])
+@_link_h1
 def api_app_check():
     """Vérification de MISE À JOUR au démarrage de Hermure (demandé) : le client envoie
     SEULEMENT le hash SHA-256 de son .exe — aucune clé, aucun compteur. Le serveur le
     compare au hash officiel configuré et répond update: true quand ils diffèrent :
     l'application annonce « Hermure must be updated » et l'utilisateur re-télécharge.
     Body: { app_hash }. Réponse: { ok, update, configured }."""
-    data = request.get_json(silent=True) or {}
+    data = _h1_body()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     if not HASH_RE.fullmatch(app_hash):
         return jsonify(ok=False, error="Invalid app hash."), 400
@@ -1479,6 +1583,7 @@ def api_app_check():
 
 
 @app.route("/api/app/hwid-status", methods=["POST"])
+@_link_h1
 def api_app_hwid_status():
     """Read-only status for the application: last reset, next reset, attempts in the last
     hour. Does NOT count as an attempt. Same checks as the redeem (rate limit, format,
@@ -1486,7 +1591,7 @@ def api_app_hwid_status():
     ip = _client_ip()
     if not _redeem_allowed(ip):
         return jsonify(ok=False, error="Too many attempts - slow down and try again in a minute."), 429
-    data = request.get_json(silent=True) or {}
+    data = _h1_body()
     key = str(data.get("key") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     if not _valid_key(key):
