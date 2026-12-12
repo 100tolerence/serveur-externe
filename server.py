@@ -155,6 +155,15 @@ SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS hwid_attempts (
+        key TEXT NOT NULL,
+        ts  DOUBLE PRECISION NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_hwid_attempts ON hwid_attempts(key, ts)
+    """,
+    """
     CREATE INDEX IF NOT EXISTS idx_commands_machine ON commands(machine_id, command, id)
     """,
 )
@@ -1146,6 +1155,8 @@ KEY_UNIT_LABELS = {
 }
 HASH_RE = re.compile(r"[0-9a-fA-F]{64}")
 HWID_RESET_COOLDOWN = 7 * 86400.0                         # one self-service HWID reset per 7 days
+HWID_MAX_ATTEMPTS = 5                                     # this many reset requests in the window = key suspended
+HWID_ATTEMPT_WINDOW = 3600.0                              # the window: one hour
 APP_HASH_ENV = (os.environ.get("HERMURE_APP_HASH") or "").strip().lower()
 
 _app_hash = hashlib.sha256
@@ -1394,6 +1405,39 @@ def api_app_hwid_reset():
     )
 
 
+@app.route("/api/app/hwid-status", methods=["POST"])
+def api_app_hwid_status():
+    """Read-only status for the application: last reset, next reset, attempts in the last
+    hour. Does NOT count as an attempt. Same checks as the redeem (rate limit, format,
+    .exe hash, existence). Body: { key, app_hash }."""
+    ip = _client_ip()
+    if not _redeem_allowed(ip):
+        return jsonify(ok=False, error="Too many attempts - slow down and try again in a minute."), 429
+    data = request.get_json(silent=True) or {}
+    key = str(data.get("key") or "").strip()
+    app_hash = str(data.get("app_hash") or "").strip().lower()
+    if not _valid_key(key):
+        return jsonify(ok=False, error="Invalid key - check it and try again."), 400
+    db = get_db()
+    expected = _app_hash_effective(db)
+    if not expected or not secrets.compare_digest(app_hash, expected):
+        return jsonify(ok=False, error="Application check failed - download the official Hermure."), 403
+    row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return jsonify(ok=False, error="Invalid key - check it and try again."), 404
+    now = time.time()
+    last = float(row["last_reset"] or 0)
+    attempts = db.execute(
+        "SELECT COUNT(*) AS n FROM hwid_attempts WHERE key = ? AND ts >= ?", (key, now - HWID_ATTEMPT_WINDOW)
+    ).fetchone()["n"]
+    return jsonify(
+        ok=True, suspended=bool(row["suspended"]), bound=bool(row["hwid"]),
+        last_reset=int(last), next_reset=int(last + HWID_RESET_COOLDOWN) if last else 0,
+        cooldown=int(HWID_RESET_COOLDOWN), attempts_1h=int(attempts), max_attempts=HWID_MAX_ATTEMPTS,
+        expiry=int(row["expires"] or 0), lifetime=not row["expires"], server_time=now,
+    )
+
+
 # ── Keys page (panel) ────────────────────────────────────────────────────────────────────
 @app.route("/keys", methods=["GET"])
 @admin_required
@@ -1493,6 +1537,7 @@ def api_keys_action():
         msg = "Key suspended — the next redeem will be refused."
     elif action == "resume":
         db.execute("UPDATE keys SET suspended = 0, susp_reason = '' WHERE key = ?", (key,))
+        db.execute("DELETE FROM hwid_attempts WHERE key = ?", (key,))
         msg = "Key resumed — it works again (HWID and remaining time untouched)."
     elif action == "resethwid":
         if not row["hwid"]:

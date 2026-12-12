@@ -62,6 +62,11 @@ SQLite and the application talks to THIS server.
   key, the remaining time is kept. A refusal during the cooldown answers `429` with the
   time left. The panel shows the last reset and the time left before the next one; the
   manual **HWID** action of the panel bypasses the cooldown and is recorded as a reset.
+- **Anti-spam** — every reset request counts, even a refused one. **5 requests within one
+  hour suspend the key** automatically (reason stored, visible on the panel). Resuming the
+  key from the panel clears its counter. The application shows the count from 3 requests on.
+- `POST /api/app/hwid-status` — body `{ key, app_hash }`. Read-only: last reset, next reset,
+  requests in the last hour, suspension. Does not count as a request.
 
 ## Run the client on a supervised PC
 
