@@ -25,6 +25,9 @@ Start locally (test):
     ADMIN_PASSWORD=test1234 SECRET_KEY=dev python server.py
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -61,6 +64,114 @@ app.config.update(
     # generous ceiling stays global; every endpoint validates its own input size.
     MAX_CONTENT_LENGTH=512 * 1024 * 1024,
 )
+
+# ------------------------------------------------------------------ secure channel (Hermure)
+# The application NEVER talks to the app endpoints in clear JSON anymore: every request
+# and every response travels in the "H1" envelope — payload encrypted with a SHA-256
+# keystream bound to a fresh nonce, signed with HMAC-SHA256, stamped with the client
+# time and replay-protected server-side (nonce cache). HTTPS (TLS) + signed ciphertext
+# + anti-replay: a proxy cannot read, forge or replay a redeem.
+# Override with HERMURE_LINK_SECRET (Render env) — MUST match the client build.
+LINK_SECRET_DEFAULT = "xK9mV2qL7pR4wT8nZ3jB6cH5fD1sG0yA"
+LINK_SECRET = (os.environ.get("HERMURE_LINK_SECRET") or LINK_SECRET_DEFAULT).encode("utf-8")
+LINK_TS_WINDOW = 180          # s of clock drift tolerated on a request
+LINK_NONCE_TTL = 900          # s a seen nonce stays remembered (replay guard)
+
+
+class LinkError(Exception):
+    pass
+
+
+def _link_keystream(nonce_hex, length):
+    """SHA-256 counter-mode keystream: sha256(secret || 'H1' || nonce || counter)."""
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hashlib.sha256(
+            LINK_SECRET + b"H1" + nonce_hex.encode("ascii") + counter.to_bytes(4, "little")
+        ).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+_link_nonce_lock = threading.Lock()
+_link_nonces = {}
+
+
+def _link_nonce_fresh(nonce):
+    """True the FIRST time this nonce is seen (within its TTL) — False = replay."""
+    now = time.time()
+    with _link_nonce_lock:
+        if len(_link_nonces) > 20000:
+            for k in [k for k, t in _link_nonces.items() if now - t > LINK_NONCE_TTL]:
+                _link_nonces.pop(k, None)
+        seen = _link_nonces.get(nonce)
+        _link_nonces[nonce] = now
+        return seen is None or now - seen > LINK_NONCE_TTL
+
+
+def _link_pack(plaintext):
+    """Wraps a server response: 'H1|<ts>|<nonce>|<b64 ciphertext>|<hmac hex>'."""
+    ts = int(time.time())
+    nonce = secrets.token_hex(16)
+    ct = bytes(a ^ b for a, b in zip(plaintext, _link_keystream(nonce, len(plaintext))))
+    sig = hmac.new(LINK_SECRET, ("H1|%d|%s|" % (ts, nonce)).encode("ascii") + ct, hashlib.sha256).hexdigest()
+    return "H1|%d|%s|%s|%s" % (ts, nonce, base64.b64encode(ct).decode("ascii"), sig)
+
+
+def _link_unpack(text):
+    """Verifies + opens a client request. Raises LinkError with a clear reason."""
+    parts = text.strip().split("|")
+    if len(parts) != 5 or parts[0] != "H1":
+        raise LinkError("Malformed secure envelope.")
+    ts_s, nonce, b64, sig = parts[1], parts[2], parts[3], parts[4]
+    if not re.fullmatch(r"\d{1,12}", ts_s) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        raise LinkError("Malformed secure envelope.")
+    if not re.fullmatch(r"[A-Za-z0-9+/=]+", b64) or not re.fullmatch(r"[0-9a-f]{64}", sig):
+        raise LinkError("Malformed secure envelope.")
+    try:
+        ct = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise LinkError("Malformed secure envelope.")
+    good = hmac.new(LINK_SECRET, ("H1|%s|%s|" % (ts_s, nonce)).encode("ascii") + ct, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(good, sig):
+        raise LinkError("Request signature check failed.")
+    try:
+        drift = abs(int(ts_s) - time.time())
+    except ValueError:
+        drift = LINK_TS_WINDOW + 1
+    if drift > LINK_TS_WINDOW:
+        raise LinkError("Request timestamp out of range — set your system clock.")
+    if not _link_nonce_fresh(nonce):
+        raise LinkError("Replay detected — request already used.")
+    ks = _link_keystream(nonce, len(ct))
+    return bytes(a ^ b for a, b in zip(ct, ks))
+
+
+def _sec_reply(payload, status=200):
+    """Every app-endpoint answer travels encrypted+signed too."""
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return app.response_class(_link_pack(body), status=status, mimetype="text/plain")
+
+
+def _sec_channel(view):
+    """Decorator for the /api/app/* endpoints: verifies + decrypts the request, hands the
+    parsed dict to the view, encrypts + signs the answer. Views now return (dict, status)."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        raw = (request.get_data(cache=True) or b"").decode("utf-8", "replace").strip()
+        if not raw.startswith("H1|"):
+            return _sec_reply({"ok": False, "error": "Unsupported client — update Hermure.", "reason": "legacy"}, 400)
+        try:
+            data = json.loads(_link_unpack(raw).decode("utf-8"))
+        except LinkError as e:
+            return _sec_reply({"ok": False, "error": str(e), "reason": "channel"}, 400)
+        except ValueError:
+            return _sec_reply({"ok": False, "error": "Malformed request body.", "reason": "json"}, 400)
+        payload, status = view(data if isinstance(data, dict) else {})
+        return _sec_reply(payload, status)
+    return wrapped
 
 
 # ------------------------------------------------------------------ database
@@ -1274,51 +1385,51 @@ def _redeem_allowed(ip):
         return True
 
 
-# ── public endpoint used by Hermure ──────────────────────────────────────────────────────
+# ── public endpoint used by Hermure (SECURE CHANNEL H1) ──────────────────────────────────
 @app.route("/api/app/redeem", methods=["POST"])
-def api_app_redeem():
-    """The application asks HERE (and only here). Body: { key, hwid, app_hash, machine }.
-    Order of the checks: rate limit → key format → .exe hash → key existence →
-    suspension → HWID lock → expiry. The FIRST valid redeem binds the HWID and starts
+@_sec_channel
+def api_app_redeem(data):
+    """The application asks HERE (and only here), through the signed+encrypted channel.
+    Order of the checks: transport → rate limit → key format → .exe hash → key existence
+    → suspension → HWID lock → expiry. The FIRST valid redeem binds the HWID and starts
     the duration; every later redeem re-checks the same HWID."""
     ip = _client_ip()
     if not _redeem_allowed(ip):
-        return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
+        return {"ok": False, "error": "Too many attempts — slow down and try again in a minute."}, 429
 
-    data = request.get_json(silent=True) or {}
     key = str(data.get("key") or "").strip()
     hwid = str(data.get("hwid") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     machine = _clean(data.get("machine"), 60)
 
     if not _valid_key(key):
-        return jsonify(ok=False, error="Invalid key — check it and try again.", reason="format", key_len=len(key)), 400
+        return {"ok": False, "error": "Invalid key — check it and try again.", "reason": "format", "key_len": len(key)}, 400
     if not _valid_hwid(hwid):
-        return jsonify(ok=False, error="Invalid machine identifier."), 400
+        return {"ok": False, "error": "Invalid machine identifier."}, 400
 
     db = get_db()
     expected = _app_hash_effective(db)
     if not expected:
-        return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
+        return {"ok": False, "error": "License server is not configured yet — contact the support."}, 503
     if not secrets.compare_digest(app_hash, expected):
-        return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
+        return {"ok": False, "error": "Application check failed — download the official Hermure."}, 403
 
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
     if row is None:
         # même message pour l'utilisateur ; la raison part seulement dans le journal client
-        return jsonify(ok=False, error="Invalid key — check it and try again.", reason="not_found"), 404
+        return {"ok": False, "error": "Invalid key — check it and try again.", "reason": "not_found"}, 404
     if row["suspended"]:
         reason = row["susp_reason"] or ""
         msg = "This key is suspended."
         if reason:
             msg += " Reason: " + reason
-        return jsonify(ok=False, error=msg), 403
+        return {"ok": False, "error": msg}, 403
 
     now = time.time()
     if row["hwid"] and row["hwid"] != hwid:
-        return jsonify(ok=False, error="This key is locked to another machine. Use Reset HWID (once every 7 days) to move it here."), 403
+        return {"ok": False, "error": "This key is locked to another machine. Use Reset HWID (once every 7 days) to move it here."}, 403
     if row["expires"] and now >= row["expires"]:
-        return jsonify(ok=False, error="This key has expired."), 403
+        return {"ok": False, "error": "This key has expired."}, 403
 
     if not row["hwid"]:
         if row["first_used"] or row["expires"]:
@@ -1340,102 +1451,98 @@ def api_app_redeem():
             (now, ip, machine, machine, key),
         )
     db.commit()
-    return jsonify(ok=True, expiry=int(expires or 0), lifetime=not expires, server_time=now)
+    return {"ok": True, "expiry": int(expires or 0), "lifetime": not expires, "server_time": now}, 200
 
 
 @app.route("/api/app/hwid-reset", methods=["POST"])
-def api_app_hwid_reset():
+@_sec_channel
+def api_app_hwid_reset(data):
     """Self-service HWID reset from Hermure, at most ONE per key every 7 days. Body:
-    { key, hwid, app_hash, machine }. Same checks as the redeem (rate limit → key format →
-    .exe hash → existence → suspension). The new PC takes the key, the remaining time is
-    kept, and the cooldown starts now. Asking again from the bound PC costs nothing."""
+    { key, hwid, app_hash, machine }. Same checks as the redeem (transport → rate limit →
+    key format → .exe hash → existence → suspension). The new PC takes the key, the
+    remaining time is kept, and the cooldown starts now."""
     ip = _client_ip()
     if not _redeem_allowed(ip):
-        return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
+        return {"ok": False, "error": "Too many attempts — slow down and try again in a minute."}, 429
 
-    data = request.get_json(silent=True) or {}
     key = str(data.get("key") or "").strip()
     hwid = str(data.get("hwid") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     machine = _clean(data.get("machine"), 60)
 
     if not _valid_key(key):
-        return jsonify(ok=False, error="Invalid key — check it and try again."), 400
+        return {"ok": False, "error": "Invalid key — check it and try again."}, 400
     if not _valid_hwid(hwid):
-        return jsonify(ok=False, error="Invalid machine identifier."), 400
+        return {"ok": False, "error": "Invalid machine identifier."}, 400
 
     db = get_db()
     expected = _app_hash_effective(db)
     if not expected:
-        return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
+        return {"ok": False, "error": "License server is not configured yet — contact the support."}, 503
     if not secrets.compare_digest(app_hash, expected):
-        return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
+        return {"ok": False, "error": "Application check failed — download the official Hermure."}, 403
 
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
     if row is None:
-        return jsonify(ok=False, error="Invalid key — check it and try again."), 404
+        return {"ok": False, "error": "Invalid key — check it and try again."}, 404
     if row["suspended"]:
-        return jsonify(ok=False, error="This key is suspended."), 403
+        return {"ok": False, "error": "This key is suspended."}, 403
 
     now = time.time()
     if row["expires"] and now >= row["expires"]:
-        return jsonify(ok=False, error="This key has expired - it cannot be reset."), 403
+        return {"ok": False, "error": "This key has expired - it cannot be reset."}, 403
     if not row["hwid"]:
-        return jsonify(ok=False, error="This key is not bound to a PC yet — just redeem it."), 400
+        return {"ok": False, "error": "This key is not bound to a PC yet — just redeem it."}, 400
     if row["hwid"] == hwid:
-        return jsonify(ok=True, expiry=int(row["expires"] or 0), lifetime=not row["expires"],
-                       server_time=now, next_reset=int((row["last_reset"] or 0) + HWID_RESET_COOLDOWN) if row["last_reset"] else 0,
-                       message="This PC is already bound to your key - nothing to reset.")
+        return {"ok": True, "expiry": int(row["expires"] or 0), "lifetime": not row["expires"],
+                "server_time": now, "next_reset": int((row["last_reset"] or 0) + HWID_RESET_COOLDOWN) if row["last_reset"] else 0,
+                "message": "This PC is already bound to your key - nothing to reset."}, 200
 
     last = float(row["last_reset"] or 0)
     if last and now - last < HWID_RESET_COOLDOWN:
         left = HWID_RESET_COOLDOWN - (now - last)
-        return jsonify(ok=False, retry_after=int(left),
-                       error="HWID already reset recently - next reset available in %s." % _fmt_left(left)), 429
+        return {"ok": False, "retry_after": int(left),
+                "error": "HWID already reset recently - next reset available in %s." % _fmt_left(left)}, 429
 
     db.execute(
         "UPDATE keys SET hwid = ?, usedby = ?, last_reset = ?, last_seen = ?, last_ip = ? WHERE key = ?",
         (hwid, machine or "Unknown-PC", now, now, ip, key),
     )
     db.commit()
-    return jsonify(
-        ok=True, expiry=int(row["expires"] or 0), lifetime=not row["expires"], server_time=now,
-        next_reset=int(now + HWID_RESET_COOLDOWN),
-        message="HWID reset - this PC is now bound to your key.",
-    )
+    return {"ok": True, "expiry": int(row["expires"] or 0), "lifetime": not row["expires"], "server_time": now,
+            "next_reset": int(now + HWID_RESET_COOLDOWN),
+            "message": "HWID reset - this PC is now bound to your key."}, 200
 
 
 @app.route("/api/app/hwid-status", methods=["POST"])
-def api_app_hwid_status():
+@_sec_channel
+def api_app_hwid_status(data):
     """Read-only status for the application: last reset, next reset, attempts in the last
-    hour. Does NOT count as an attempt. Same checks as the redeem (rate limit, format,
-    .exe hash, existence). Body: { key, app_hash }."""
+    hour. Does NOT count as an attempt. Same checks as the redeem (transport, rate limit,
+    format, .exe hash, existence). Body: { key, app_hash }."""
     ip = _client_ip()
     if not _redeem_allowed(ip):
-        return jsonify(ok=False, error="Too many attempts - slow down and try again in a minute."), 429
-    data = request.get_json(silent=True) or {}
+        return {"ok": False, "error": "Too many attempts - slow down and try again in a minute."}, 429
     key = str(data.get("key") or "").strip()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     if not _valid_key(key):
-        return jsonify(ok=False, error="Invalid key - check it and try again."), 400
+        return {"ok": False, "error": "Invalid key - check it and try again."}, 400
     db = get_db()
     expected = _app_hash_effective(db)
     if not expected or not secrets.compare_digest(app_hash, expected):
-        return jsonify(ok=False, error="Application check failed - download the official Hermure."), 403
+        return {"ok": False, "error": "Application check failed - download the official Hermure."}, 403
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
     if row is None:
-        return jsonify(ok=False, error="Invalid key - check it and try again."), 404
+        return {"ok": False, "error": "Invalid key - check it and try again."}, 404
     now = time.time()
     last = float(row["last_reset"] or 0)
     attempts = db.execute(
         "SELECT COUNT(*) AS n FROM hwid_attempts WHERE key = ? AND ts >= ?", (key, now - HWID_ATTEMPT_WINDOW)
     ).fetchone()["n"]
-    return jsonify(
-        ok=True, suspended=bool(row["suspended"]), bound=bool(row["hwid"]),
-        last_reset=int(last), next_reset=int(last + HWID_RESET_COOLDOWN) if last else 0,
-        cooldown=int(HWID_RESET_COOLDOWN), attempts_1h=int(attempts), max_attempts=HWID_MAX_ATTEMPTS,
-        expiry=int(row["expires"] or 0), lifetime=not row["expires"], server_time=now,
-    )
+    return {"ok": True, "suspended": bool(row["suspended"]), "bound": bool(row["hwid"]),
+            "last_reset": int(last), "next_reset": int(last + HWID_RESET_COOLDOWN) if last else 0,
+            "cooldown": int(HWID_RESET_COOLDOWN), "attempts_1h": int(attempts), "max_attempts": HWID_MAX_ATTEMPTS,
+            "expiry": int(row["expires"] or 0), "lifetime": not row["expires"], "server_time": now}, 200
 
 
 # ── Keys page (panel) ────────────────────────────────────────────────────────────────────

@@ -21,6 +21,7 @@ an external licensing service.
 | `ADMIN_PASSWORD` | **yes** | Administrator password — creates the admin account at first start. |
 | `SECRET_KEY` | recommended | Flask session signing key. `render.yaml` auto-generates one; setting it yourself keeps sessions valid across restarts. |
 | `HERMURE_APP_HASH` | recommended | SHA-256 (64 hex characters) of the official Hermure .exe. Set here, it survives Render restarts (the free plan wipes the SQLite disk) even before anyone opens the panel. You can also register the hash from the Keys page by uploading the .exe — same effect. |
+| `HERMURE_LINK_SECRET` | recommended | Shared secret of the H1 secure channel between Hermure and this server (requests AND answers are encrypted + signed + replay-protected). MUST match the client build; the built-in default is the same on both sides. |
 | `PYTHON_VERSION` | no | Pinned by `render.yaml` (`3.12.8`). |
 | `SENTINEL_ONLINE_THRESHOLD` | no | Seconds without heartbeat before a PC shows offline (default `30`). |
 
@@ -49,8 +50,21 @@ SQLite and the application talks to THIS server.
 - **Persistence** — keys survive restarts three ways: SQLite on disk, the
   admin's browser snapshot that re-seeds automatically after a Render restart,
   and the JSON export/import.
+- **Account persistence (v1.8.22)** — users no longer disappear on a restart/redeploy:
+  every admin page load refreshes the browser snapshot of the accounts (localStorage)
+  and, when the database comes back with only the bootstrapped admin, the snapshot is
+  re-seeded automatically from ANY panel page — with retries and the remembered CSRF
+  token, not only from the panel page as before.
 
 ## Application endpoints (used by Hermure)
+
+- **SECURE CHANNEL H1 (v1.8.22)** — the application NEVER speaks clear JSON to the app
+  endpoints anymore: every request and every answer travels in an envelope
+  `H1|<timestamp>|<nonce>|<b64 ciphertext>|<hmac hex>` — payload encrypted with a
+  SHA-256 keystream bound to a fresh nonce, signed with HMAC-SHA256, timestamped
+  (±180 s of drift tolerated) and replay-protected (nonce cache). A body that does not
+  start with `H1|` is refused with `Unsupported client — update Hermure`. The bodies
+  below describe the DECRYPTED JSON inside the envelope.
 
 - `POST /api/app/redeem` — body `{ key, hwid, app_hash, machine }`.
   Checks in order: rate limit (30/min/IP) → key format → .exe hash → key

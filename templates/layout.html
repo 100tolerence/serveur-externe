@@ -16,7 +16,7 @@
       <a href="/users" class="nav-item {% if active == 'users' %}active{% endif %}">{{ ic('users') }}<span>Users</span></a>
       {% endif %}
     </nav>
-    <div class="side-foot">
+    <div class="side-foot" data-role="{{ role }}">
       <div class="who">
         <span class="who-name">{{ username }}</span>
         <span class="who-role">{{ 'Administrator' if role == 'admin' else 'Viewer' }}</span>

@@ -106,3 +106,86 @@
   tick();
   setInterval(tick, 1000);
 })();
+
+/* Sentinel — license accounts snapshot (survives server restarts AND updates).
+   Runs on EVERY page while an administrator is logged in:
+   1. the CSRF token seen on any page is remembered (the restore needs it);
+   2. the accounts are snapshotted to localStorage on every page load, so the
+      backup is always fresh even if the admin never visits the Users page;
+   3. after a server restart / redeploy (database wiped, only the bootstrapped
+      admin left) the snapshot is re-seeded automatically — with RETRIES, from
+      ANY page. Users no longer disappear when the server restarts. */
+(function () {
+  'use strict';
+  var USERS_KEY = 'sentinel.users.v1';
+  var CSRF_KEY = 'sentinel.csrf.v1';
+  var MACH_KEY = 'sentinel.machines.v1';
+
+  function role() {
+    var el = document.querySelector('[data-role]');
+    return el ? (el.getAttribute('data-role') || '') : '';
+  }
+
+  function grabCsrf() {
+    var el = document.querySelector('[data-csrf]');
+    if (el) {
+      var t = el.getAttribute('data-csrf') || '';
+      if (t) { try { localStorage.setItem(CSRF_KEY, t); } catch (e) { /* private mode */ } }
+    }
+    try { return localStorage.getItem(CSRF_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function loadJson(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(key) || 'null') || fallback; } catch (e) { return fallback; }
+  }
+
+  function saveUsersSnapshot() {
+    return fetch('/api/users', { cache: 'no-store', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { if (!r.ok) throw 0; return r.json(); })
+      .then(function (d) {
+        if (d && d.ok && Array.isArray(d.users) && d.users.length) {
+          try { localStorage.setItem(USERS_KEY, JSON.stringify(d.users)); } catch (e) { /* private mode */ }
+        }
+      })
+      .catch(function () { /* offline or not admin: nothing to do */ });
+  }
+
+  function usersCount() {
+    return fetch('/api/state', { cache: 'no-store', headers: { 'Accept': 'application/json' } })
+      .then(function (r) { if (!r.ok) throw 0; return r.json(); })
+      .then(function (d) { return (d && d.ok) ? (d.users_count || 0) : -1; });
+  }
+
+  function restoreOnce(users, machines) {
+    var csrf = grabCsrf();
+    if (!csrf) return Promise.reject(0);
+    return fetch('/api/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Accept': 'application/json' },
+      body: JSON.stringify({ users: users, machines: machines })
+    }).then(function (r) { if (!r.ok) throw 0; return r.json(); });
+  }
+
+  function maybeRestore() {
+    if (role() !== 'admin') return;
+    grabCsrf();
+    var users = loadJson(USERS_KEY, null);
+    if (!users || !users.length) { saveUsersSnapshot(); return; }
+    usersCount().then(function (n) {
+      // Database intact (more than the bootstrapped admin): snapshot refresh only.
+      if (n > 1) { saveUsersSnapshot(); return; }
+      // Database wiped: re-seed the accounts + remembered machines, up to 6 tries.
+      var machines = loadJson(MACH_KEY, []);
+      var tries = 0;
+      var attempt = function () {
+        tries++;
+        restoreOnce(users, machines)
+          .then(function () { saveUsersSnapshot(); })
+          .catch(function () { if (tries < 6) setTimeout(attempt, 1500 * tries); });
+      };
+      attempt();
+    }).catch(function () { /* server unreachable: retried on the next page */ });
+  }
+
+  maybeRestore();
+})();
