@@ -1570,7 +1570,13 @@ def api_app_check():
     SEULEMENT le hash SHA-256 de son .exe — aucune clé, aucun compteur. Le serveur le
     compare au hash officiel configuré et répond update: true quand ils diffèrent :
     l'application annonce « Hermure must be updated » et l'utilisateur re-télécharge.
-    Body: { app_hash }. Réponse: { ok, update, configured }."""
+    Body: { app_hash }. Réponse: { ok, update, configured }.
+    Rate limit : la route est publique — le même limiteur par IP que le redeem la
+    protège du scan en force brute (l'app ne la frappe qu'UNE fois par session, la
+    limite ne la gêne jamais)."""
+    ip = _client_ip()
+    if not _redeem_allowed(ip):
+        return jsonify(ok=False, error="Too many attempts — slow down and try again in a minute."), 429
     data = _h1_body()
     app_hash = str(data.get("app_hash") or "").strip().lower()
     if not HASH_RE.fullmatch(app_hash):
