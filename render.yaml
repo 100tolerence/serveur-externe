@@ -21,3 +21,9 @@ services:
         sync: false           # SHA-256 of the official Hermure.exe — the anti-forgery lock, survives restarts
       - key: SENTINEL_ONLINE_THRESHOLD
         value: "30"
+      - key: CF_ACCOUNT_ID
+        sync: false           # Cloudflare → ID du compte (voir D1.md, étape 4)
+      - key: CF_D1_DATABASE_ID
+        sync: false           # Cloudflare → ID de la base D1 (voir D1.md, étape 3)
+      - key: CF_API_TOKEN
+        sync: false           # Cloudflare → jeton API avec accès D1 (voir D1.md, étape 5) — SECRET

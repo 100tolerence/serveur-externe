@@ -34,6 +34,8 @@ import secrets
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import timedelta
 from functools import wraps
 
@@ -79,10 +81,136 @@ def _is_duplicate(exc):
     return isinstance(exc, sqlite3.IntegrityError)
 
 
+# ------------------------------------------------------------------ Cloudflare D1 (hors disque)
+# Les COMPTES, les CLÉS et les réglages (app_kv) vivent dans Cloudflare D1 : SQLite géré
+# par Cloudflare, joint par son API REST. Ils survivent aux redémarrages, aux
+# redéploiements et aux remises à zéro du disque Render — sans rien écrire sur le disque.
+# Les MACHINES (PC supervisés) et leurs commandes restent dans la SQLite locale, comme
+# avant : elles se renvoient toutes seules à chaque heartbeat.
+D1_ACCOUNT_ID = (os.environ.get("CF_ACCOUNT_ID") or "").strip()
+D1_DATABASE_ID = (os.environ.get("CF_D1_DATABASE_ID") or "").strip()
+D1_API_TOKEN = (os.environ.get("CF_API_TOKEN") or "").strip()
+D1_ENABLED = bool(D1_ACCOUNT_ID and D1_DATABASE_ID and D1_API_TOKEN)
+D1_LOCAL_TABLES = ("machines", "commands", "hwid_attempts")   # ceux-ci restent locaux
+D1_TIMEOUT = 15                                              # secondes par requête
+
+
+class _D1Error(Exception):
+    pass
+
+
+def _d1_query(sql, params=()):
+    """Une requête SQL vers D1 (API REST Cloudflare). Renvoie (lignes, meta)."""
+    url = "https://api.cloudflare.com/client/v4/accounts/%s/d1/database/%s/query" % (
+        D1_ACCOUNT_ID, D1_DATABASE_ID)
+    body = json.dumps({"sql": sql, "params": list(params)}).encode("utf-8")
+    headers = {"Authorization": "Bearer " + D1_API_TOKEN, "Content-Type": "application/json"}
+    data = None
+    last_err = ""
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=D1_TIMEOUT) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            # Cloudflare a répondu une erreur (SQL refusé, token invalide, base introuvable) :
+            # inutile de réessayer, on remonte le message exact
+            try:
+                data = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                data = {"success": False, "errors": [{"message": "HTTP %s" % exc.code}]}
+            break
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last_err = str(exc)
+            time.sleep(0.5 * (attempt + 1))
+    if data is None:
+        raise _D1Error("D1 injoignable : %s" % last_err)
+    if not data.get("success"):
+        msgs = "; ".join(str(e.get("message", e)) for e in (data.get("errors") or [])) or "erreur inconnue"
+        raise _D1Error(msgs)
+    result = (data.get("result") or [{}])[0] or {}
+    if result.get("success") is False:
+        raise _D1Error("; ".join(str(e) for e in (result.get("errors") or [])) or "requête refusée")
+    return result.get("results") or [], result.get("meta") or {}
+
+
+class _D1Cursor:
+    """Imite le curseur sqlite3 utilisé par le serveur (fetchone, fetchall, rowcount, lastrowid)."""
+
+    def __init__(self, rows, meta):
+        self._rows = rows
+        self.rowcount = int(meta.get("changes") or 0)
+        self.lastrowid = meta.get("last_row_id")
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _D1Connection:
+    """Connexion D1 : chaque requête est validée par Cloudflare (pas de transaction multi-requêtes)."""
+
+    def execute(self, sql, params=()):
+        try:
+            rows, meta = _d1_query(sql, params)
+        except _D1Error as exc:
+            msg = str(exc)
+            if "UNIQUE constraint" in msg or "constraint failed" in msg or "PRIMARY KEY" in msg:
+                raise sqlite3.IntegrityError(msg)
+            raise sqlite3.OperationalError(msg)
+        return _D1Cursor(rows, meta)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class _Router:
+    """Aiguille chaque requête : machines/commandes → SQLite locale ; comptes, clés et
+    réglages → D1. Le reste du serveur n'a rien à savoir de cette séparation."""
+
+    def __init__(self, local, remote):
+        self.local = local
+        self.remote = remote
+
+    def execute(self, sql, params=()):
+        low = sql.lower()
+        for table in D1_LOCAL_TABLES:
+            if re.search(r"\b%s\b" % table, low):
+                return self.local.execute(sql, params)
+        return self.remote.execute(sql, params)
+
+    def commit(self):
+        self.local.commit()
+
+    def rollback(self):
+        self.local.rollback()
+
+    def close(self):
+        try:
+            self.local.close()
+        except Exception:
+            pass
+
+
+def _make_router():
+    local = _connect()
+    remote = _D1Connection() if D1_ENABLED else local
+    return _Router(local, remote)
+
+
 def get_db():
     db = getattr(g, "_db", None)
     if db is None:
-        db = g._db = _connect()
+        db = g._db = _make_router()
     return db
 
 
@@ -187,7 +315,12 @@ COMMAND_TIMEOUT = 600       # 10 min without an answer from the PC => failure
 
 
 def ensure_db():
-    db = _connect()
+    if D1_ENABLED:
+        print("[hermure] comptes, clés et réglages : Cloudflare D1 (hors disque)", flush=True)
+    else:
+        print("[hermure] D1 non configuré (CF_ACCOUNT_ID / CF_D1_DATABASE_ID / CF_API_TOKEN) : "
+              "comptes et clés en SQLite locale — ils seront PERDUS au redémarrage Render", flush=True)
+    db = _make_router()
     try:
         for stmt in SCHEMA:
             db.execute(stmt)
@@ -1923,6 +2056,20 @@ def api_keys_hash_clear():
     db.commit()
     effective = _app_hash_effective(db)
     return jsonify(ok=True, configured=bool(effective), masked=_app_hash_masked(effective))
+
+
+# ── diagnostic du stockage (admin) : sert au tutoriel D1.md pour vérifier la connexion ──
+@app.route("/api/storage")
+@admin_required
+def api_storage():
+    """Dit où vivent les comptes et les clés, et teste la connexion à D1 (SELECT 1)."""
+    if not D1_ENABLED:
+        return jsonify(ok=False, d1=False, error="D1 non configuré : CF_ACCOUNT_ID, CF_D1_DATABASE_ID et CF_API_TOKEN manquent.")
+    try:
+        _d1_query("SELECT 1 AS ok")
+    except _D1Error as exc:
+        return jsonify(ok=False, d1=True, error=str(exc))
+    return jsonify(ok=True, d1=True, error="")
 
 
 # ------------------------------------------------------------------ startup

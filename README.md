@@ -46,9 +46,8 @@ SQLite and the application talks to THIS server.
   **Delete**.
 - **Export JSON** — download every key as a JSON backup;
   **Import JSON** — merge an exported file back.
-- **Persistence** — keys survive restarts three ways: SQLite on disk, the
-  admin's browser snapshot that re-seeds automatically after a Render restart,
-  and the JSON export/import.
+- **Persistence** — keys live in Cloudflare D1 (see the Persistence section), and the
+  JSON export/import stays available as an extra backup.
 
 ## Application endpoints (used by Hermure)
 
@@ -105,29 +104,24 @@ Strict response headers on every page: `Content-Security-Policy`
 (6 tries then a 60 s lock), the redeem endpoint is rate-limited too, and
 sessions are CSRF-protected.
 
-## Memory across restarts (important)
+## Persistence (comptes et clés) — Cloudflare D1
 
-Render's **free plan wipes the disk on every restart**: the SQLite database
-(accounts, machines, keys, collected results) is reset. Sentinel therefore
-keeps a snapshot in the **browser's localStorage**:
+Les **comptes**, les **clés** et les **réglages** (hash du .exe) sont stockés dans
+**Cloudflare D1** (SQLite géré par Cloudflare). Ils survivent aux redémarrages, aux
+redéploiements et aux remises à zéro du disque Render, **sans rien écrire sur le disque**.
 
-- every known PC and every generated key stays available, even after a server
-  restart or a database wipe;
-- when an administrator opens the panel and the server database is empty
-  (fresh restart), the panel **automatically re-uploads** the snapshot:
-  accounts, machines AND keys are restored in a few seconds, with no external
-  service and no paid plan. The .exe hash comes back the same way (or from the
-  `HERMURE_APP_HASH` environment variable, which works even before anyone
-  opens the panel).
+Les **machines** (PC supervisés) restent dans une SQLite locale comme avant : elles se
+renvoient toutes seules à chaque heartbeat, il n'y a rien à sauvegarder.
 
-Limits to be aware of:
+Mise en place pas à pas : voir **[D1.md](D1.md)**. En résumé, trois variables sur Render :
+`CF_ACCOUNT_ID`, `CF_D1_DATABASE_ID`, `CF_API_TOKEN`.
 
-- restoration needs the usual admin browser (the one holding the snapshot)
-  to open the panel at least once after each restart;
-- a brand-new browser/device will only see machines once they send a
-  heartbeat again (or once the admin's panel visit has restored the snapshot);
-- for keys, the JSON **Export** is the bulletproof backup: import it anywhere,
-  anytime.
+Si ces trois variables sont absentes, le serveur démarre quand même avec une SQLite
+locale, et il l'annonce dans les journaux : les comptes et clés seront alors perdus au
+prochain redémarrage Render.
+
+Le panneau a aussi une route de diagnostic `GET /api/storage` (administrateur) qui teste
+la connexion à D1.
 
 ## Local test
 
