@@ -173,20 +173,87 @@ class _D1Connection:
         pass
 
 
+# ── cache de lecture D1 (économie d'appels) ─────────────────────────────────────────────
+# Toutes les lectures SELECT sur users / keys / app_kv sont gardées en mémoire pendant
+# D1_CACHE_TTL secondes (une ligne, une liste, un compteur). Toute écriture sur la table
+# vide SON cache avant et après (un seul processus : l'invalidation est exacte). Le TTL ne
+# sert qu'à rattraper une modification faite directement dans le tableau de bord Cloudflare.
+D1_CACHE_TTL = 60.0
+D1_CACHE_TABLES = ("users", "keys", "app_kv")
+_d1_cache = {}                       # table -> {(sql, params): (expire, lignes)}
+_d1_cache_lock = threading.Lock()
+_D1_WRITE = re.compile(r"^\s*(INSERT|UPDATE|DELETE|REPLACE|ALTER|CREATE|DROP)\b", re.IGNORECASE)
+
+
+class _CachedCursor:
+    """Curseur servi depuis le cache : même forme que _D1Cursor."""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.rowcount = 0
+        self.lastrowid = None
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+def _d1_cache_clear(table):
+    with _d1_cache_lock:
+        _d1_cache.pop(table, None)
+
+
+def _d1_cache_get(table, ckey):
+    with _d1_cache_lock:
+        entry = _d1_cache.get(table, {}).get(ckey)
+    if entry is None or entry[0] < time.time():
+        return None
+    return entry[1]
+
+
+def _d1_cache_put(table, ckey, rows):
+    with _d1_cache_lock:
+        _d1_cache.setdefault(table, {})[ckey] = (time.time() + D1_CACHE_TTL, rows)
+
+
 class _Router:
     """Aiguille chaque requête : machines/commandes → SQLite locale ; comptes, clés et
-    réglages → D1. Le reste du serveur n'a rien à savoir de cette séparation."""
+    réglages → D1, avec cache de lecture. Le reste du serveur n'a rien à savoir de cela."""
 
     def __init__(self, local, remote):
         self.local = local
         self.remote = remote
+        self.cache_on = remote is not local
 
     def execute(self, sql, params=()):
         low = sql.lower()
         for table in D1_LOCAL_TABLES:
             if re.search(r"\b%s\b" % table, low):
                 return self.local.execute(sql, params)
-        return self.remote.execute(sql, params)
+        if not self.cache_on:
+            return self.remote.execute(sql, params)
+        touched = [t for t in D1_CACHE_TABLES if re.search(r"\b%s\b" % t, low)]
+        if _D1_WRITE.match(sql):
+            # écriture : on vide le cache des tables touchées AVANT et APRÈS (lecture concurrente)
+            for t in touched:
+                _d1_cache_clear(t)
+            cur = self.remote.execute(sql, params)
+            for t in touched:
+                _d1_cache_clear(t)
+            return cur
+        if len(touched) != 1 or not sql.lstrip().upper().startswith("SELECT"):
+            return self.remote.execute(sql, params)
+        table = touched[0]
+        ckey = (sql, tuple(str(x) for x in params))
+        rows = _d1_cache_get(table, ckey)
+        if rows is not None:
+            return _CachedCursor(rows)
+        cur = self.remote.execute(sql, params)
+        rows = cur.fetchall()
+        _d1_cache_put(table, ckey, rows)
+        return _CachedCursor(rows)
 
     def commit(self):
         self.local.commit()
@@ -608,12 +675,15 @@ def _login_success(ip):
 
 # ------------------------------------------------------------------ auth
 def current_user():
+    if "_cu" in g:
+        return g._cu
     uid = session.get("user")
-    if not uid:
-        return None
-    row = get_db().execute(
-        "SELECT username, role, perms FROM users WHERE username = ?", (uid,)
-    ).fetchone()
+    row = None
+    if uid:
+        row = get_db().execute(
+            "SELECT username, role, perms FROM users WHERE username = ?", (uid,)
+        ).fetchone()
+    g._cu = row
     return row
 
 
@@ -1625,10 +1695,12 @@ def api_app_redeem():
         )
     else:
         expires = row["expires"]
-        db.execute(
-            "UPDATE keys SET last_seen = ?, last_ip = ?, usedby = CASE WHEN ? != '' THEN ? ELSE usedby END WHERE key = ?",
-            (now, ip, machine, machine, key),
-        )
+        # écriture D1 limitée : last_seen au plus toutes les 5 min, ou tout de suite si la machine change
+        if now - float(row["last_seen"] or 0) > 300 or (machine and machine != row["usedby"]):
+            db.execute(
+                "UPDATE keys SET last_seen = ?, last_ip = ?, usedby = CASE WHEN ? != '' THEN ? ELSE usedby END WHERE key = ?",
+                (now, ip, machine, machine, key),
+            )
     db.commit()
     return jsonify(ok=True, expiry=int(expires or 0), lifetime=not expires, server_time=now)
 
