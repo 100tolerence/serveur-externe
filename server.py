@@ -1281,7 +1281,7 @@ def api_app_redeem():
     machine = _clean(data.get("machine"), 60)
 
     if not _valid_key(key):
-        return jsonify(ok=False, error="Invalid key — check it and try again."), 400
+        return jsonify(ok=False, error="Invalid key — check it and try again.", reason="format", key_len=len(key)), 400
     if not _valid_hwid(hwid):
         return jsonify(ok=False, error="Invalid machine identifier."), 400
 
@@ -1294,7 +1294,8 @@ def api_app_redeem():
 
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
     if row is None:
-        return jsonify(ok=False, error="Invalid key — check it and try again."), 404
+        # même message pour l'utilisateur ; la raison part seulement dans le journal client
+        return jsonify(ok=False, error="Invalid key — check it and try again.", reason="not_found"), 404
     if row["suspended"]:
         reason = row["susp_reason"] or ""
         msg = "This key is suspended."
