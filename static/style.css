@@ -536,3 +536,19 @@ select { appearance: none; padding-right: 30px;
   padding: 5px 8px; background: var(--raised); border: 1px solid var(--line-2); border-radius: 6px;
   user-select: all; word-break: break-all;
 }
+
+/* ── .exe hash list (multi-builds v1.8.30) ─────────────────────────────────────── */
+.hk-hash-list { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 0; }
+.hk-hash-list:empty { display: none; }
+.hk-hash-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--raised);
+}
+.hk-hash-name { font-weight: 600; font-size: 13px; color: var(--text); }
+.hk-hash-row code {
+  font-family: var(--mono); font-size: 12px; color: var(--ok);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 3px 7px;
+}
+.hk-hash-meta { font-size: 12px; color: var(--muted); }
+.hk-hash-row .btn-mini { margin-left: auto; }

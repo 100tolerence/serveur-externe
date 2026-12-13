@@ -7,25 +7,27 @@
 
 <section class="card ka-conn" id="hk-hash" data-configured="{{ '1' if hash_configured else '0' }}" data-masked="{{ hash_masked }}" data-csrf="{{ csrf }}">
   <div class="ka-conn-main">
-    <span class="kpi-label"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg> Application protection (.exe hash)</span>
+    <span class="kpi-label"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg> Application protection (.exe hashes)</span>
     <p class="ka-conn-state" id="hk-state">
       {% if hash_configured %}
-      <i class="dot dot-ok"></i> Protected — only the official .exe (<code>{{ hash_masked }}</code>) can redeem keys.
+      <i class="dot dot-ok"></i> Protected — {{ hash_count }} build{{ '' if hash_count == 1 else 's' }} accepted (<code>{{ hash_masked }}</code>{{ ' · ' + hash_meta_name if hash_meta_name else '' }}): any of them can redeem keys.
       {% else %}
       <i class="dot dot-bad"></i> No hash registered — keys CANNOT be redeemed until you upload the Hermure .exe below.
       {% endif %}
     </p>
   </div>
   <div class="ka-conn-form">
+    <input type="text" id="hk-name" placeholder="Build name (e.g. v1.8.30 clean)" autocomplete="off" spellcheck="false" maxlength="80">
     <label class="btn btn-primary hk-upload" for="hk-file">
       <svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg> Upload the .exe
       <input type="file" id="hk-file" accept=".exe,application/octet-stream" hidden>
     </label>
     <input type="text" id="hk-paste" placeholder="…or paste a SHA-256 (64 hex characters)" autocomplete="off" spellcheck="false">
-    <button type="button" class="btn" id="hk-paste-save">Save hash</button>
-    <button type="button" class="btn btn-danger-solid {{ '' if hash_configured else 'hidden' }}" id="hk-clear">Forget</button>
+    <button type="button" class="btn" id="hk-paste-save">Add hash</button>
+    <button type="button" class="btn btn-danger-solid {{ '' if hash_configured else 'hidden' }}" id="hk-clear">Forget all</button>
   </div>
-  <p class="ka-conn-hint">The hash is computed HERE from the file you upload (the .exe is never stored). Every redeem sends the hash of its own .exe: only a perfect match passes — a modified or faked Hermure is refused. A pasted hash works too (certutil -hashfile Hermure.exe SHA256).</p>
+  <div id="hk-hash-list" class="hk-hash-list"></div>
+  <p class="ka-conn-hint">The hash is computed HERE from the file you upload (the .exe is never stored). Every redeem sends the hash of its own .exe: ANY build in the list passes. Uploading a new .exe ADDS it — the older ones keep working, each row carries the name you give it (so you always know which hash is which) and can be deleted individually with its Delete button. A pasted hash works too (certutil -hashfile Hermure.exe SHA256).</p>
 </section>
 
 <section class="toolbar">

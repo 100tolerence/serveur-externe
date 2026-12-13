@@ -15,7 +15,7 @@
   var rows = [];
   var filter = 'all';
   var search = '';
-  var hashSettings = { app_hash: '', app_hash_meta: {} };
+  var hashSettings = { app_hash: '', app_hash_meta: {}, app_hashes: [] };
 
   var elRows = document.getElementById('hk-rows');
   var elError = document.getElementById('hk-error');
@@ -99,17 +99,26 @@
     saveSnapshot();
   }
 
-  /* ---------------- .exe hash ---------------- */
+  /* ---------------- .exe hash (multi-builds v1.8.30) ---------------- */
   var elHash = document.getElementById('hk-hash');
   var elHashState = document.getElementById('hk-state');
+  var elHashList = document.getElementById('hk-hash-list');
 
-  function renderHash(masked, configured, metaName) {
+  function fmtSize(n) {
+    if (!n) return '';
+    var mb = n / (1024 * 1024);
+    return (mb >= 1 ? mb.toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+  }
+
+  function renderHash(masked, configured, metaName, count, envProtected) {
     elHash.dataset.configured = configured ? '1' : '0';
     var clearBtn = document.getElementById('hk-clear');
     if (clearBtn) clearBtn.classList.toggle('hidden', !configured);
     if (configured) {
-      elHashState.innerHTML = '<i class="dot dot-ok"></i> Protected — only the official .exe (<code></code>) can redeem keys.' +
-        (metaName ? ' <span class="muted">from ' + esc(metaName) + '</span>' : '');
+      var n = count || 0;
+      var head = '<i class="dot dot-ok"></i> Protected — ' + n + ' build' + (n === 1 ? '' : 's') + ' accepted: ANY of them can redeem keys.';
+      if (!n && envProtected) head = '<i class="dot dot-ok"></i> Protected by the HERMURE_APP_HASH environment variable.';
+      elHashState.innerHTML = head + (metaName && n ? ' <span class="muted">latest: ' + esc(metaName) + ' (<code></code>)</span>' : (envProtected && n ? ' <span class="muted">+ the HERMURE_APP_HASH env var also passes</span>' : ''));
       var code = elHashState.querySelector('code');
       if (code) code.textContent = masked || '';
     } else {
@@ -117,12 +126,36 @@
     }
   }
 
+  function renderHashList(list) {
+    var rows = Array.isArray(list) ? list : [];
+    elHashList.innerHTML = rows.map(function (h) {
+      var meta = [];
+      if (h.size) meta.push(fmtSize(h.size));
+      if (h.date) meta.push(fmtStamp.format(new Date(h.date * 1000)));
+      return '<div class="hk-hash-row" data-hash="' + esc(h.hash) + '">' +
+        '<span class="hk-hash-name">' + esc(h.name || 'Hermure.exe') + '</span>' +
+        '<code title="' + esc(h.hash) + '">' + esc(h.masked || '') + '</code>' +
+        (meta.length ? '<span class="hk-hash-meta">' + esc(meta.join(' · ')) + '</span>' : '') +
+        '<button type="button" class="btn-mini is-bad" data-act="del-hash">Delete</button>' +
+      '</div>';
+    }).join('');
+  }
+
+  function applyHashPayload(r) {
+    hashSettings = {
+      app_hash: r.full || '',
+      app_hash_meta: r.meta || {},
+      app_hashes: r.hashes || []
+    };
+    renderHash(r.masked, r.configured, (r.meta && r.meta.name) || '', (r.hashes || []).length, !!r.env_protected);
+    renderHashList(r.hashes || []);
+    saveSnapshot();
+  }
+
   async function loadHash() {
     var r = await api('/api/keys/hash');
     if (!r.ok) return;
-    hashSettings = { app_hash: r.full || '', app_hash_meta: r.meta || {} };
-    renderHash(r.masked, r.configured, (r.meta && r.meta.name) || '');
-    saveSnapshot();
+    applyHashPayload(r);
   }
 
   document.getElementById('hk-file').addEventListener('change', async function () {
@@ -132,12 +165,16 @@
     toast('Hashing ' + f.name + '…', true);
     var fd = new FormData();
     fd.append('file', f);
+    var nameInput = document.getElementById('hk-name');
+    var wanted = (nameInput.value || '').trim();
+    if (wanted) fd.append('name', wanted);
     var r = await api('/api/keys/hash', fd);
     if (r.ok) {
-      hashSettings = { app_hash: r.full || '', app_hash_meta: r.meta || {} };
-      renderHash(r.masked, true, (r.meta && r.meta.name) || '');
-      saveSnapshot();
-      toast('Hash registered — only this .exe can redeem keys now.', true);
+      if (wanted) nameInput.value = '';
+      applyHashPayload(r);
+      toast(r.added === false
+        ? (r.message || 'Already registered.')
+        : 'Hash added — ' + ((r.hashes || []).length) + ' build(s) can redeem keys now.', true);
     } else {
       toast(r.error || 'Upload failed.', false);
     }
@@ -147,30 +184,55 @@
     var input = document.getElementById('hk-paste');
     var h = (input.value || '').trim().toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(h)) { toast('Give a full SHA-256: 64 hexadecimal characters.', false); return; }
-    var r = await api('/api/keys/hash', { hash: h });
+    var nameInput = document.getElementById('hk-name');
+    var wanted = (nameInput.value || '').trim();
+    var r = await api('/api/keys/hash', { hash: h, name: wanted });
     if (r.ok) {
       input.value = '';
-      hashSettings = { app_hash: r.full || '', app_hash_meta: r.meta || {} };
-      renderHash(r.masked, true, '(pasted)');
-      saveSnapshot();
-      toast('Hash registered — only this .exe can redeem keys now.', true);
+      if (wanted) nameInput.value = '';
+      applyHashPayload(r);
+      toast(r.added === false
+        ? (r.message || 'Already registered.')
+        : 'Hash added — ' + ((r.hashes || []).length) + ' build(s) can redeem keys now.', true);
     } else {
       toast(r.error || 'Save failed.', false);
     }
   });
 
+  /* delete ONE hash (the name label keeps the list readable) */
+  elHashList.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('.btn-mini[data-act="del-hash"]');
+    if (!btn) return;
+    var row = btn.closest('.hk-hash-row');
+    var h = row && row.dataset.hash;
+    if (!h) return;
+    var name = (row.querySelector('.hk-hash-name') || {}).textContent || h.slice(0, 12);
+    appConfirm({ title: 'Delete this build\'s hash', message: '"' + name + '" will no longer be able to redeem keys. The other registered builds keep working.', confirmText: 'Delete' })
+      .then(async function (ok) {
+        if (!ok) return;
+        var r = await api('/api/keys/hash', { hash: h }, 'DELETE');
+        if (r.ok) {
+          applyHashPayload(r);
+          toast('Hash deleted — ' + ((r.hashes || []).length) + ' build(s) left.', true);
+        } else {
+          toast(r.error || 'Failed.', false);
+        }
+      });
+  });
+
   var clearBtn = document.getElementById('hk-clear');
   if (clearBtn) {
     clearBtn.addEventListener('click', function () {
-      appConfirm({ title: 'Forget the .exe hash', message: 'Keys can no longer be redeemed until a new hash is registered.', confirmText: 'Forget' })
+      appConfirm({ title: 'Forget ALL the .exe hashes', message: 'Keys can no longer be redeemed until a new hash is registered (the HERMURE_APP_HASH environment variable, if set, keeps protecting the app).', confirmText: 'Forget all' })
         .then(async function (ok) {
           if (!ok) return;
           var r = await api('/api/keys/hash', undefined, 'DELETE');
           if (r.ok) {
-            hashSettings = { app_hash: '', app_hash_meta: {} };
-            renderHash('', r.configured, '');
+            hashSettings = { app_hash: '', app_hash_meta: {}, app_hashes: [] };
+            renderHash('', r.configured, '', 0, !!r.env_protected);
+            renderHashList([]);
             saveSnapshot();
-            toast(r.configured ? 'Forgotten — but the HERMURE_APP_HASH environment variable still protects the app.' : 'Hash forgotten.', r.configured);
+            toast(r.configured ? 'Forgotten — but the HERMURE_APP_HASH environment variable still protects the app.' : 'All hashes forgotten.', r.configured);
           } else {
             toast(r.error || 'Failed.', false);
           }

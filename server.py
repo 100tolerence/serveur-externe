@@ -1488,13 +1488,84 @@ def _fmt_left(secs):
     return "%dm" % max(m, 1)
 
 
-# ── .exe hash (the anti-forgery lock) ────────────────────────────────────────────────────
+# ── .exe hashes (the anti-forgery lock) ──────────────────────────────────────────────────
+def _app_hashes(db):
+    """ALL the accepted .exe hashes (v1.8.30, demandé) — the anti-forgery lock accepts
+    ANY of them, so a new build is ADDED to the list and the older ones keep working.
+    Stored as a JSON list in app_kv['app_hashes'] ({hash, name, size, date} entries, the
+    name being the label the admin gives each build). Seeded on first read from the
+    LEGACY single-hash keys (app_hash + app_hash_meta) so an existing install migrates
+    without any manual step; HERMURE_APP_HASH (env) stays an always-accepted fallback."""
+    raw = _kv_get(db, "app_hashes", "")
+    if raw:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            out = []
+            for h in data:
+                if not isinstance(h, dict):
+                    continue
+                hx = str(h.get("hash") or "").strip().lower()
+                if not HASH_RE.fullmatch(hx):
+                    continue
+                out.append({
+                    "hash": hx,
+                    "name": _clean(str(h.get("name") or ""), 80) or "Hermure.exe",
+                    "size": int(h.get("size") or 0),
+                    "date": float(h.get("date") or 0.0),
+                })
+            if out:
+                return out
+    legacy = _kv_get(db, "app_hash", "").strip().lower()
+    if HASH_RE.fullmatch(legacy):
+        meta = _app_hash_meta(db)
+        return [{
+            "hash": legacy,
+            "name": _clean(str(meta.get("name") or ""), 80) or "Hermure.exe",
+            "size": int(meta.get("size") or 0),
+            "date": float(meta.get("date") or 0.0),
+        }]
+    return []
+
+
+def _app_hashes_save(db, lst):
+    """Persists the list AND mirrors the first entry into the legacy single-hash keys
+    (older panels, exports and the browser snapshot keep working unchanged)."""
+    lst = list(lst)
+    _kv_set(db, "app_hashes", json.dumps(lst))
+    if lst:
+        first = lst[0]
+        _kv_set(db, "app_hash", first["hash"])
+        _kv_set(db, "app_hash_meta", json.dumps({"name": first.get("name"), "size": first.get("size"), "date": first.get("date")}))
+    else:
+        db.execute("DELETE FROM app_kv WHERE key IN ('app_hash', 'app_hash_meta')")
+
+
+def _app_hash_any(db):
+    """Is the anti-forgery lock armed at all? (any registered hash, or the env one)"""
+    return bool(_app_hashes(db)) or bool(APP_HASH_ENV)
+
+
+def _app_hash_accepted(db, app_hash):
+    """True when the hash presented by the client matches ANY registered hash (or the
+    env one): every build the admin registered can redeem — a modified/fake build whose
+    hash is in nobody's list is still refused."""
+    if not app_hash:
+        return False
+    for h in _app_hashes(db):
+        if secrets.compare_digest(app_hash, h["hash"]):
+            return True
+    return bool(APP_HASH_ENV and secrets.compare_digest(app_hash, APP_HASH_ENV))
+
+
 def _app_hash_effective(db):
-    """The hash saved from the panel wins; the HERMURE_APP_HASH environment variable
-    (Render) keeps the lock alive across the restarts that wipe the disk."""
-    stored = _kv_get(db, "app_hash", "").strip().lower()
-    if stored:
-        return stored
+    """PRIMARY hash, for display only: the first of the list, else the env one. The
+    CHECKS, eux, passent par _app_hash_accepted (ANY hash of the list)."""
+    lst = _app_hashes(db)
+    if lst:
+        return lst[0]["hash"]
     return APP_HASH_ENV
 
 
@@ -1657,10 +1728,11 @@ def api_app_redeem():
         return jsonify(ok=False, error="Invalid machine identifier."), 400
 
     db = get_db()
-    expected = _app_hash_effective(db)
-    if not expected:
+    # v1.8.30 : le verrou anti-falsification accepte TOUT hash enregistré — les builds
+    # officiels s'accumulent dans la liste du panneau, un ancien .exe reste donc valable
+    if not _app_hash_any(db):
         return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
-    if not secrets.compare_digest(app_hash, expected):
+    if not _app_hash_accepted(db, app_hash):
         return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
 
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
@@ -1728,10 +1800,11 @@ def api_app_hwid_reset():
         return jsonify(ok=False, error="Invalid machine identifier."), 400
 
     db = get_db()
-    expected = _app_hash_effective(db)
-    if not expected:
+    # v1.8.30 : le verrou anti-falsification accepte TOUT hash enregistré — les builds
+    # officiels s'accumulent dans la liste du panneau, un ancien .exe reste donc valable
+    if not _app_hash_any(db):
         return jsonify(ok=False, error="License server is not configured yet — contact the support."), 503
-    if not secrets.compare_digest(app_hash, expected):
+    if not _app_hash_accepted(db, app_hash):
         return jsonify(ok=False, error="Application check failed — download the official Hermure."), 403
 
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
@@ -1790,7 +1863,8 @@ def api_app_check():
     expected = _app_hash_effective(db)
     if not expected:
         return jsonify(ok=True, update=False, configured=False)
-    return jsonify(ok=True, update=not secrets.compare_digest(app_hash, expected), configured=True)
+    # v1.8.30 : « à jour » = le hash présenté est dans la liste des builds acceptés
+    return jsonify(ok=True, update=not _app_hash_accepted(db, app_hash), configured=True)
 
 
 @app.route("/api/app/hwid-status", methods=["POST"])
@@ -1808,8 +1882,7 @@ def api_app_hwid_status():
     if not _valid_key(key):
         return jsonify(ok=False, error="Invalid key - check it and try again."), 400
     db = get_db()
-    expected = _app_hash_effective(db)
-    if not expected or not secrets.compare_digest(app_hash, expected):
+    if not _app_hash_any(db) or not _app_hash_accepted(db, app_hash):
         return jsonify(ok=False, error="Application check failed - download the official Hermure."), 403
     row = db.execute("SELECT * FROM keys WHERE key = ?", (key,)).fetchone()
     if row is None:
@@ -1832,16 +1905,17 @@ def api_app_hwid_status():
 @admin_required
 def keys_page():
     db = get_db()
-    stored = _app_hash_effective(db)
-    meta = _app_hash_meta(db) if stored else {}
+    hashes = _app_hashes(db)
+    stored = hashes[0]["hash"] if hashes else APP_HASH_ENV
     return render_template(
         "keys.html",
         active="keys",
         csrf=session.get("csrf", ""),
         hash_configured=bool(stored),
         hash_masked=_app_hash_masked(stored),
-        hash_meta_name=_clean(meta.get("name"), 80),
-        hash_meta_date=meta.get("date") or 0,
+        hash_meta_name=_clean(hashes[0].get("name"), 80) if hashes else "",
+        hash_meta_date=hashes[0].get("date") or 0 if hashes else 0,
+        hash_count=len(hashes),
         **_ctx(),
     )
 
@@ -2011,7 +2085,8 @@ def api_keys_export():
     payload = {
         "kind": "hermure-keys",
         "exported_at": time.time(),
-        "settings": {"app_hash": _kv_get(db, "app_hash", ""), "app_hash_meta": _app_hash_meta(db)},
+        "settings": {"app_hash": _kv_get(db, "app_hash", ""), "app_hash_meta": _app_hash_meta(db),
+                     "app_hashes": _app_hashes(db)},
         "keys": [dict(r) for r in rows],
     }
     stamp = time.strftime("%Y%m%d")
@@ -2052,48 +2127,84 @@ def api_keys_restore():
     added = _insert_imported(db, entries)
     settings_ok = False
     settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-    h = str(settings.get("app_hash") or "").strip().lower()
-    if HASH_RE.fullmatch(h) and not _kv_get(db, "app_hash", ""):
-        _kv_set(db, "app_hash", h)
-        meta = settings.get("app_hash_meta")
-        if isinstance(meta, dict):
-            _kv_set(db, "app_hash_meta", json.dumps(meta))
-        settings_ok = True
+    hashes = settings.get("app_hashes")
+    restored_list = False
+    if isinstance(hashes, list) and hashes and not _kv_get(db, "app_hashes", ""):
+        clean = []
+        for entry in hashes:
+            if not isinstance(entry, dict):
+                continue
+            hx = str(entry.get("hash") or "").strip().lower()
+            if not HASH_RE.fullmatch(hx):
+                continue
+            clean.append({
+                "hash": hx,
+                "name": _clean(str(entry.get("name") or ""), 80) or "Hermure.exe",
+                "size": int(entry.get("size") or 0),
+                "date": float(entry.get("date") or 0.0),
+            })
+        if clean:
+            _app_hashes_save(db, clean)
+            settings_ok = True
+            restored_list = True
+    if not restored_list:
+        # ancien format de snapshot (un seul hash) : la même sauvegarde reste lisible
+        h = str(settings.get("app_hash") or "").strip().lower()
+        if HASH_RE.fullmatch(h) and not _kv_get(db, "app_hash", ""):
+            _kv_set(db, "app_hash", h)
+            meta = settings.get("app_hash_meta")
+            if isinstance(meta, dict):
+                _kv_set(db, "app_hash_meta", json.dumps(meta))
+            settings_ok = True
     db.commit()
     return jsonify(ok=True, keys=added, settings=settings_ok)
 
 
-# ── .exe hash settings (upload → SHA-256) ────────────────────────────────────────────────
+# ── .exe hash settings (upload → SHA-256, liste MULTI-BUILDS v1.8.30) ──
+def _hashes_payload(lst):
+    """The list as the panel receives it: each entry with its masked form ready to show."""
+    return [{"hash": h["hash"], "masked": _app_hash_masked(h["hash"]), "name": h["name"],
+             "size": h["size"], "date": h["date"]} for h in lst]
+
+
 @app.route("/api/keys/hash", methods=["GET"])
 @admin_required
 def api_keys_hash_get():
     db = get_db()
-    effective = _app_hash_effective(db)
-    meta = _app_hash_meta(db) if effective else {}
+    lst = _app_hashes(db)
+    primary = lst[0]["hash"] if lst else APP_HASH_ENV
     return jsonify(
         ok=True,
-        configured=bool(effective),
-        masked=_app_hash_masked(effective),
-        full=effective,
-        from_env=bool(effective and not _kv_get(db, "app_hash", "")),
-        meta=meta,
+        configured=bool(lst) or bool(APP_HASH_ENV),
+        masked=_app_hash_masked(primary),
+        full=primary,
+        from_env=bool(not lst and APP_HASH_ENV),
+        meta={"name": lst[0]["name"], "size": lst[0]["size"], "date": lst[0]["date"]} if lst else {},
+        hashes=_hashes_payload(lst),
+        env_protected=bool(APP_HASH_ENV),
     )
 
 
 @app.route("/api/keys/hash", methods=["POST"])
 @admin_required
 def api_keys_hash_set():
-    """Registers the hash of the OFFICIAL Hermure .exe. Two ways: upload the file
-    (the hash is computed HERE, streamed, the file is never written to disk) or paste
-    a 64-hex SHA-256 computed elsewhere. From then on, ONLY an application that
-    presents this exact hash can redeem a key — a modified/fake build is refused."""
+    """Registers the hash of ANOTHER official Hermure .exe (v1.8.30, demandé) : uploads
+    ACCUMULATE — a new .exe is ADDED to the accepted list, it NEVER replaces the ones
+    already registered (every build that ever worked keeps redeeming). Two ways: upload
+    the file (the hash is computed HERE, streamed, the file is never written to disk) or
+    paste a 64-hex SHA-256 computed elsewhere. Each entry carries a NAME (the label the
+    admin chooses, to know which hash corresponds to which build) and can be deleted
+    individually (DELETE with { hash }). A duplicate hash is not re-added: its name is
+    refreshed instead."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     db = get_db()
-    if request.files.get("file") is not None:
+    size = 0
+    uploaded = request.files.get("file") is not None
+    pasted_name = ""
+    if uploaded:
         f = request.files["file"]
         digest = _app_hash()
-        size = 0
         while True:
             chunk = f.stream.read(1024 * 1024)
             if not chunk:
@@ -2105,29 +2216,57 @@ def api_keys_hash_set():
         if size == 0:
             return jsonify(ok=False, error="empty file"), 400
         h = digest.hexdigest()
-        meta = {"name": _clean(f.filename, 80) or "Hermure.exe", "size": size, "date": time.time()}
+        name = _clean(request.form.get("name"), 80) or _clean(f.filename, 80) or "Hermure.exe"
     else:
         data = request.get_json(silent=True) or {}
         h = str(data.get("hash") or "").strip().lower()
         if not HASH_RE.fullmatch(h):
             return jsonify(ok=False, error="give a valid SHA-256 hash (64 hexadecimal characters) or upload the .exe"), 400
-        meta = {"name": "(pasted)", "size": 0, "date": time.time()}
-    _kv_set(db, "app_hash", h)
-    _kv_set(db, "app_hash_meta", json.dumps(meta))
+        pasted_name = _clean(str(data.get("name") or ""), 80)
+        name = pasted_name or "(pasted)"
+    lst = _app_hashes(db)
+    existing = next((e for e in lst if e["hash"] == h), None)
+    if existing is not None:
+        # déjà enregistré : PAS de doublon — on rafraîchit juste son libellé si fourni
+        if uploaded or pasted_name:
+            existing["name"] = name
+        _app_hashes_save(db, lst)
+        db.commit()
+        return jsonify(ok=True, added=False, configured=True, masked=_app_hash_masked(h), full=h,
+                       meta=existing, hashes=_hashes_payload(lst),
+                       message="This hash was already registered — its name was refreshed instead.")
+    entry = {"hash": h, "name": name, "size": size, "date": time.time()}
+    lst.append(entry)
+    _app_hashes_save(db, lst)
     db.commit()
-    return jsonify(ok=True, configured=True, masked=_app_hash_masked(h), full=h, meta=meta)
+    return jsonify(ok=True, added=True, configured=True, masked=_app_hash_masked(h), full=h,
+                   meta=entry, hashes=_hashes_payload(lst))
 
 
 @app.route("/api/keys/hash", methods=["DELETE"])
 @admin_required
 def api_keys_hash_clear():
+    """v1.8.30 (demandé) — l'admin garde la main sur CHAQUE build : DELETE avec { hash }
+    retire CETTE entrée de la liste ; sans body, TOUTE la liste est oubliée (le
+    comportement historique du bouton Forget)."""
     if not _csrf_ok():
         return jsonify(ok=False, error="invalid CSRF token"), 400
     db = get_db()
-    db.execute("DELETE FROM app_kv WHERE key IN ('app_hash', 'app_hash_meta')")
+    data = request.get_json(silent=True) or {}
+    h = str(data.get("hash") or "").strip().lower()
+    lst = _app_hashes(db)
+    if h:
+        before = len(lst)
+        lst = [e for e in lst if e["hash"] != h]
+        if len(lst) == before:
+            return jsonify(ok=False, error="this hash is not in the registered list"), 404
+    else:
+        lst = []
+    _app_hashes_save(db, lst)
     db.commit()
     effective = _app_hash_effective(db)
-    return jsonify(ok=True, configured=bool(effective), masked=_app_hash_masked(effective))
+    return jsonify(ok=True, configured=bool(effective), masked=_app_hash_masked(effective),
+                   hashes=_hashes_payload(lst), env_protected=bool(APP_HASH_ENV))
 
 
 # ── diagnostic du stockage (admin) : sert au tutoriel D1.md pour vérifier la connexion ──
